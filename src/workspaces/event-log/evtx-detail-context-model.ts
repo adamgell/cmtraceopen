@@ -152,7 +152,8 @@ function instant(raw: string) {
 }
 
 export function submittedEventTime(record: EvtxRecord) {
-  if (record.timestampEpoch !== null) return record.timestampEpoch;
+  if (record.timestampEpoch !== null) return Number.isFinite(record.timestampEpoch) ? record.timestampEpoch : null;
+  if (record.originKind === "log") return null;
   const text = trimUnicodeWhitespace(record.timestamp);
   const time = instant(text) === null ? NaN : Date.parse(text);
   return Number.isFinite(time) ? time : null;
@@ -520,7 +521,7 @@ export function bindWindowSelection(
   observedProcessIds?: ReadonlyMap<number, number>,
 ) {
   if (!window || window.sessionKey !== sessionKey || !selectedRecord ||
-    selectedRecord.timestampEpoch !== window.centerMs) return null;
+    submittedEventTime(selectedRecord) !== window.centerMs) return null;
   const index = buildOriginIndex(loaded, submitted);
   const ordinal = submitted.indexOf(selectedRecord);
   if (!index.has(selectedRecord) || ordinal < 0) return null;

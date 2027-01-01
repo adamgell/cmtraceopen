@@ -13,9 +13,8 @@ import { recordOrdinal, sessionKeyOf } from "./evtx-correlation-load";
 import { isUniqueArchiveTarget, selectRecordAndShowDetails, showArchiveRecord } from "./evtx-select-record";
 import { openCorrelationView } from "./evtx-correlation-store";
 import { chainTitle, keyHeader, type PlotMarker } from "./evtx-correlation-view-model";
-import { bindWindowSelection } from "./evtx-detail-context-model";
+import { bindWindowSelection, submittedEventTime } from "./evtx-detail-context-model";
 import { useWindowLinks } from "./EvtxDetailContext";
-import { hasUsableTimestamp } from "./evtx-filter";
 import { findRecordById, recordDetailsLabel } from "./evtx-insights-data";
 import { EVTX_DOCK_WINDOW_OPTIONS_MS, evtxPanelToggleId, evtxViewTabId, useEvtxLayoutStore } from "./evtx-layout-store";
 import { useEvtxStore } from "./evtx-store";
@@ -63,7 +62,7 @@ export default function EvtxCorrelationDock({
   const selectedId = useEvtxStore((s) => s.selectedRecordId);
   const timeZoneMode = useEvtxStore((s) => s.timeZoneMode);
   const selection = useMemo(() => findRecordById(loaded, selectedId), [loaded, selectedId]);
-  const centerMs = selection && hasUsableTimestamp(selection) ? selection.timestampEpoch : null;
+  const centerMs = selection ? submittedEventTime(selection) : null;
   const data = useEvtxCorrelationData();
   const disputedOrdinals = useMemo(() => {
     const current = data.currentDisputedOrdinals;

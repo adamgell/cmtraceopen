@@ -276,16 +276,18 @@ it("withholds the chain when the first window contains more events than the sess
 it.each([
   ["event", false], ["event", true], ["log", false], ["log", true],
   ["log", "one claim"], ["log", "both claims"], ["log", "disputed twin"],
-  ["event", "recovered"], ["event", "disagreeing text"],
+  ["event", "recovered"], ["event", "disagreeing text"], ["event", "unknown offset"],
 ] as const)("activates only the submitted archive %s copy (%s)", async (kind, mode) => {
   const replaced = mode === true;
   prepareDock();
   const center = recordFor(1);
   const source = kind === "log" ? "Setup.log" : "System.evtx";
   const native = recordFor(7);
+  const invalidTime = mode === "disagreeing text" || mode === "unknown offset";
+  const iso = new Date(native.timestampEpoch + Number(mode === "disagreeing text")).toISOString();
   const target = { ...native, id: 42, originKind: kind, sourceLabel: source,
-    ...(mode === "recovered" || mode === "disagreeing text" ? {
-      timestampEpoch: null, timestamp: new Date(native.timestampEpoch + Number(mode === "disagreeing text")).toISOString(),
+    ...(mode === "recovered" || invalidTime ? {
+      timestampEpoch: null, timestamp: mode === "unknown offset" ? iso.replace("Z", "-00:00") : iso,
     } : {}),
     ...(kind === "log" ? { eventId: 0, provider: "", computer: "", channel: source } : {}) };
   const twin = { ...target, id: 43 };
@@ -311,8 +313,9 @@ it.each([
   if (bothClaims) items.push({ ...peer, logInput: { kind: "record", ordinal: 2 } });
   const status = { sessionId: "session", revision: 1, totalItems: submitted.length,
     eventItems: kind === "log" ? 1 : 2, logItems: kind === "log" ? submitted.length - 1 : 0 };
-  vi.spyOn(deps, "queryWindow").mockImplementation(async (_, startMs, endMs) => ({
-    ...status, startMs, endMs, offset: 0, windowItems: items.length, windowItemsBeforeCenter: 0,
+  const query = vi.spyOn(deps, "queryWindow").mockImplementation(async (_, startMs, endMs) => ({
+    ...status, startMs, endMs, offset: 0, windowItems: items.length,
+    windowItemsBeforeCenter: items.filter(item => item.timestampMs < (startMs + endMs) / 2).length,
     items, omittedItems: 0, serializedBytes: 1024, nextOffset: null,
   }));
   const view = <EvtxCorrelationDock status={status} submitted={submitted} />;
@@ -329,15 +332,24 @@ it.each([
     if (replaced) useEvtxStore.setState({ records: [twin, center, { ...target }] });
     fireEvent.click(marker);
   });
-  const blocked = replaced || mode === "one claim" || mode === "disputed twin" || mode === "disagreeing text";
+  const blocked = replaced || mode === "one claim" || mode === "disputed twin" || invalidTime;
   expect(useEvtxStore.getState().selectedRecordId).toBe(blocked ? center.id : target.id);
   expect(useEvtxLayoutStore.getState().railTab).toBe(blocked ? "insights" : "details");
-  if (mode === "disagreeing text" || mode === "recovered") {
-    const refusal = within(dock()).queryAllByRole("status").find(node =>
+  if (invalidTime || mode === "recovered") {
+    await settle();
+    const panel = within(dock());
+    const refusal = panel.queryAllByRole("status").find(node =>
       /original (?:event|input) record could not be verified/i.test(node.textContent ?? ""),
     );
-    if (mode === "disagreeing text") expect(refusal).toBeVisible();
-    else expect(refusal).toBeUndefined();
+    if (invalidTime) {
+      expect(refusal).toBeVisible();
+      expect(query).toHaveBeenCalledTimes(1);
+      expect(panel.getByRole("button", { name: /message 1, Selected$/ })).toBeVisible();
+    } else {
+      expect(refusal).toBeUndefined();
+      expect(query).toHaveBeenNthCalledWith(2, "session", native.timestampEpoch - 75_000, native.timestampEpoch + 75_000, expect.any(Number));
+      expect(panel.getByRole("button", { name: /message 7, Selected$/ })).toBeVisible();
+    }
   }
   if (mode === "one claim" || mode === "both claims") {
     const refusal = within(dock()).queryAllByRole("status").find(node =>
