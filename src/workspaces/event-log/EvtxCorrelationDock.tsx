@@ -11,7 +11,7 @@ import { coverageGapNotice, edgeInputNotice, keyKindLabel, scopeDisclosure, unre
 import { describeUnplaced, notPlacedLabel } from "./evtx-unplaced";
 import { activeDockChain, buildDockPlot, dockEdgesComplete } from "./evtx-correlation-dock-model";
 import { recordOrdinal, sessionKeyOf } from "./evtx-correlation-load";
-import { isUniqueArchiveTarget, selectRecordAndShowDetails, showArchiveRecord } from "./evtx-select-record";
+import { isRecordVisible, isUniqueArchiveTarget, selectRecordAndShowDetails, showArchiveRecord } from "./evtx-select-record";
 import { openCorrelationView } from "./evtx-correlation-store";
 import { chainTitle, keyHeader, type PlotMarker } from "./evtx-correlation-view-model";
 import { bindWindowSelection } from "./evtx-detail-context-model";
@@ -42,6 +42,7 @@ function windowReadNotice(window: LoadedCorrelationWindow): string {
 }
 
 interface DockProps {
+  nowEpoch: number;
   analysisPending?: boolean;
   status: PublishedWindowStatus | null;
   submitted: readonly EvtxRecord[];
@@ -51,7 +52,7 @@ interface DockProps {
 }
 
 export default function EvtxCorrelationDock({
-  analysisPending = false, status, submitted, submittedEntries, disputedOrdinals: suppliedDisputes, observedProcessIds,
+  nowEpoch, analysisPending = false, status, submitted, submittedEntries, disputedOrdinals: suppliedDisputes, observedProcessIds,
 }: DockProps) {
   const controlsId = useId();
   const bodyId = useId();
@@ -61,6 +62,8 @@ export default function EvtxCorrelationDock({
   const { primary } = useRailTextColors();
   const visible = useEvtxLayoutStore((s) => s.panels.dock);
   const loaded = useEvtxStore((s) => s.records);
+  const sourceMode = useEvtxStore((s) => s.sourceMode);
+  const timeWindow = useEvtxStore((s) => s.timeWindow);
   const selectedId = useEvtxStore((s) => s.selectedRecordId);
   const timeZoneMode = useEvtxStore((s) => s.timeZoneMode);
   const selection = useMemo(() => findRecordById(loaded, selectedId), [loaded, selectedId]);
@@ -136,15 +139,16 @@ export default function EvtxCorrelationDock({
           !binding.nearbyCandidates().includes(item)))) return false;
     const record = binding.inputRecords[ordinal];
     if (!record) return false;
+    const anchor = live.sourceMode === sourceMode && live.timeWindow === timeWindow ? nowEpoch : undefined;
     if (item.origin.kind === "log") {
       return record.timestampEpoch === marker.timestampMs && isUniqueArchiveTarget(record, submitted) &&
-        binding.verifyArchive(item) !== null && showArchiveRecord(record);
+        binding.verifyArchive(item) !== null && showArchiveRecord(record, anchor);
     }
     if (item.logInput !== undefined || record.originKind === "log" ||
         submitted.some((row, index) => index !== ordinal && row.id === record.id)) return false;
     if (item === binding.selected ? record !== selection : !binding.verifiedEvent(item)) return false;
     const owners = live.records.filter(row => row.id === record.id);
-    if (owners.length !== 1 || owners[0] !== record) return false;
+    if (owners.length !== 1 || owners[0] !== record || !isRecordVisible(record, live, anchor)) return false;
     selectRecordAndShowDetails(record.id);
     return true;
   };

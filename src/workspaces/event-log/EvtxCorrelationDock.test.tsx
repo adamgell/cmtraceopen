@@ -34,7 +34,7 @@ function prepareDock() {
   useEvtxCorrelationStore.getState().selectChain(null);
 }
 
-function show(partial = false, scenario?: "wrong total" | "event overdraw" | "bad entry" | "partial edges" | "six lanes" | "missing computer", firstTimeOffsetMs = 0) {
+function show(partial = false, scenario?: "wrong total" | "event overdraw" | "bad entry" | "partial edges" | "six lanes" | "missing computer" | "live 24h" | "live all", firstTimeOffsetMs = 0) {
   prepareDock();
   const timed = [recordFor(1), { ...recordFor(2), channel: "Linked" }, recordFor(120)];
   if (scenario === "six lanes") {
@@ -44,8 +44,12 @@ function show(partial = false, scenario?: "wrong total" | "event overdraw" | "ba
     ...record, activityId: record.id === 120 ? null : "key-pair",
     ...(scenario === "missing computer" && record.id === 1 ? { computer: "Unknown", computerMissing: true } : {}),
   }));
-  const records = [...placed, { ...recordFor(4), timestampEpoch: null }];
-  useEvtxStore.setState({ records, selectedRecordId: 1, isLoading: false, timeZoneMode: "utc" });
+  const live = scenario === "live 24h" || scenario === "live all";
+  if (live) vi.setSystemTime(recordFor(1).timestampEpoch + 86_400_000);
+  const records = live ? placed : [...placed, { ...recordFor(4), timestampEpoch: null }];
+  useEvtxStore.setState({ records, selectedRecordId: live ? 2 : 1, isLoading: false, timeZoneMode: "utc",
+    ...(live ? { sourceMode: "live" as const, timeRange: null } : {}),
+    timeWindow: scenario === "live 24h" ? "24h" : "all", selectedChannels: new Set(records.map(row => row.channel)) });
   const items = placed.map(({ id, timestampEpoch, channel, activityId }, inputOrdinal) => {
     const item = eventItem(id, timestampEpoch);
     if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
@@ -94,7 +98,7 @@ function show(partial = false, scenario?: "wrong total" | "event overdraw" | "ba
   vi.spyOn(deps, "queryTimelinePage").mockRejectedValue(new Error("Continuation failed"));
   const dockStatus = scenario === "event overdraw" ? { ...status, eventItems: 1, logItems: 2 } : status;
   render(<EvtxCorrelationProvider value={data}>
-    <EvtxCorrelationDock status={dockStatus} submitted={records} />
+    <EvtxCorrelationDock nowEpoch={Date.now()} status={dockStatus} submitted={records} />
   </EvtxCorrelationProvider>);
   return { query, data };
 }
@@ -212,6 +216,27 @@ it.each([0, 1])("Enter verifies a nearby event without a computer (time offset: 
   expect(useEvtxLayoutStore.getState().railTab).toBe("details");
 });
 
+it.each(["unchanged", "narrow range", "narrow window"])("keeps the live dock window anchor until criteria change (%s)", async mode => {
+  show(false, mode === "narrow window" ? "live all" : "live 24h");
+  const peer = recordFor(1).timestampEpoch;
+  expect(Date.now() - 86_400_000).toBe(peer);
+  act(() => useEvtxLayoutStore.setState({ railTab: "insights" }));
+  await settle();
+  expect(Date.now() - 86_400_000).toBeGreaterThan(peer);
+  const marker = within(dock()).getByRole("button", { name: /message 1,/ });
+  expect(marker).toBeVisible();
+  act(() => {
+    if (mode === "narrow range") {
+      const startMs = recordFor(2).timestampEpoch;
+      expect(useEvtxStore.getState().setTimeRange({ startMs, endMs: startMs + 1 })).toBe(true);
+    }
+    if (mode === "narrow window") useEvtxStore.setState({ timeWindow: "24h" });
+    fireEvent.click(marker);
+  });
+  expect(useEvtxStore.getState().selectedRecordId).toBe(mode === "unchanged" ? 1 : 2);
+  expect(useEvtxLayoutStore.getState().railTab).toBe(mode === "unchanged" ? "details" : "insights");
+});
+
 it("recenters, clears the prior chain and skips reads for an untimed selection", async () => {
   const { query } = show();
   await settle();
@@ -254,7 +279,7 @@ it.each(["filtered out", "access denied"])("limits the single-entry notice to th
     items: [selected], omittedItems: 0, serializedBytes: 1024, nextOffset: null,
   }));
   render(<EvtxCorrelationProvider value={data}>
-    <EvtxCorrelationDock status={status} submitted={submitted} />
+    <EvtxCorrelationDock nowEpoch={Date.now()} status={status} submitted={submitted} />
   </EvtxCorrelationProvider>);
   await settle();
   expect(query).toHaveBeenCalledWith("session", center.timestampEpoch - 75_000, center.timestampEpoch + 75_000, expect.any(Number));
@@ -336,7 +361,7 @@ it.each([
       items, omittedItems: 0, serializedBytes: 1024, nextOffset: null,
     }));
     render(<EvtxCorrelationProvider value={data}>
-      <EvtxCorrelationDock status={status} submitted={submitted} />
+      <EvtxCorrelationDock nowEpoch={Date.now()} status={status} submitted={submitted} />
     </EvtxCorrelationProvider>);
     await settle();
     const panel = within(dock());
@@ -380,6 +405,7 @@ it.each([
   ["event", false], ["event", true], ["log", false], ["log", true],
   ["log", "one claim"], ["log", "both claims"], ["log", "disputed twin"], ["log", "missing owner"],
   ["event", "recovered"], ["event", "disagreeing text"], ["event", "unknown offset"],
+  ["event", "event ID filter"], ["event", "record scope"],
 ] as const)("activates only the submitted archive %s copy (%s)", async (kind, mode) => {
   const replaced = mode === true;
   prepareDock();
@@ -398,6 +424,7 @@ it.each([
   const submitted = mode === "one claim" || bothClaims ? [center, target, twin] : [center, target];
   useEvtxStore.setState({
     records: [twin, center, target], selectedRecordId: center.id, isLoading: false,
+    filterEventIds: "", recordScope: null, timeRange: null,
     timeWindow: "all", selectedChannels: new Set([center.channel, target.channel]),
   });
   useEvtxLayoutStore.setState({ railTab: "insights" });
@@ -421,7 +448,7 @@ it.each([
     windowItemsBeforeCenter: items.filter(item => item.timestampMs < (startMs + endMs) / 2).length,
     items, omittedItems: 0, serializedBytes: 1024, nextOffset: null,
   }));
-  const view = <EvtxCorrelationDock status={status} submitted={submitted} />;
+  const view = <EvtxCorrelationDock nowEpoch={Date.now()} status={status} submitted={submitted} />;
   if (mode === "disputed twin") {
     const data = { ...makeData({ items, edges: [] }), inputRecords: submitted, currentDisputedOrdinals: new Set([2]) };
     render(<EvtxCorrelationProvider value={data}>{view}</EvtxCorrelationProvider>);
@@ -443,12 +470,28 @@ it.each([
   expect(markers).toHaveLength(mode === "both claims" ? 2 : 1);
   const [marker] = markers;
   if (!marker) throw new Error("Expected a nearby marker");
+  const filtered = mode === "event ID filter" || mode === "record scope";
+  const loaded = useEvtxStore.getState().records;
   act(() => {
     if (replaced) useEvtxStore.setState({ records: [twin, center, { ...target }] });
     if (mode === "missing owner") useEvtxStore.setState({ records: [twin, center] });
+    if (mode === "event ID filter") {
+      expect(target.eventId).not.toBe(center.eventId);
+      useEvtxStore.setState({ filterEventIds: String(center.eventId) });
+    }
+    if (mode === "record scope") {
+      expect(useEvtxStore.getState().setRecordScope({
+        kind: "chain", title: "Center only", records: new Set([center]),
+        counts: { notLoaded: 0, noUsableIdentity: 0, ambiguous: 0, bounded: false },
+      })).toBe(true);
+    }
+    if (filtered) {
+      expect(useEvtxStore.getState().records).toBe(loaded);
+      expect(useEvtxStore.getState().selectedRecordId).toBe(center.id);
+    }
     fireEvent.click(marker);
   });
-  const blocked = replaced || mode === "missing owner" || mode === "one claim" || mode === "disputed twin";
+  const blocked = filtered || replaced || mode === "missing owner" || mode === "one claim" || mode === "disputed twin";
   expect(useEvtxStore.getState().selectedRecordId).toBe(blocked ? center.id : target.id);
   expect(useEvtxLayoutStore.getState().railTab).toBe(blocked ? "insights" : "details");
   if (mode === "recovered") {
@@ -523,7 +566,7 @@ it.each(["valid", "untimed", "wrong source", "wrong timestamp", "linked", "linke
       ...status, startMs, endMs, offset: 0, windowItems: 2, windowItemsBeforeCenter: 0,
       items: [selected, neighbor], omittedItems: 0, serializedBytes: 1024, nextOffset: null,
     }));
-    const view = <EvtxCorrelationDock status={status} submitted={records} submittedEntries={submittedEntries} />;
+    const view = <EvtxCorrelationDock nowEpoch={Date.now()} status={status} submitted={records} submittedEntries={submittedEntries} />;
     if (linked) {
       const edge = synthetic("pair", rid(1), timelineOriginId(neighbor.origin));
       selected.origin.activityId = edge.key.value;
@@ -584,7 +627,7 @@ it("keeps an absent analysis idle for a timed selection", async () => {
   const selected = recordFor(1);
   useEvtxStore.setState({ records: [selected], selectedRecordId: selected.id, isLoading: false });
   const query = vi.spyOn(deps, "queryWindow").mockRejectedValue(new Error("Unexpected read"));
-  render(<EvtxCorrelationDock status={null} submitted={[]} />);
+  render(<EvtxCorrelationDock nowEpoch={Date.now()} status={null} submitted={[]} />);
   await settle();
   expect(dock()).toHaveTextContent("No current analysis is available.");
   expect(dock()).not.toHaveAttribute("aria-busy", "true");
@@ -642,7 +685,7 @@ it.each([
     items, omittedItems: records.length - items.length, nextOffset: items.length, serializedBytes: 1024,
   }));
   const page = vi.spyOn(deps, "queryTimelinePage").mockRejectedValue(new Error("Continuation failed"));
-  render(<EvtxCorrelationDock status={status} submitted={records} />);
+  render(<EvtxCorrelationDock nowEpoch={Date.now()} status={status} submitted={records} />);
   await settle();
   expect(page).toHaveBeenCalled();
   const panel = within(dock());
