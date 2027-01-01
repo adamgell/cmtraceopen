@@ -1,6 +1,6 @@
 import { requireFixture } from "../../test-utils/require-fixture";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { isWithinTimeRange } from "./evtx-filter";
+import { countHiddenForWantOfTimestamp, isWithinTimeRange, selectVisibleRecords } from "./evtx-filter";
 import {
   HISTOGRAM_BAR_AREA_PX,
   HISTOGRAM_INTERVALS_MS,
@@ -355,6 +355,33 @@ describe("buildHistogram", () => {
     const sum = (level: EvtxLevel) => histogram.buckets.reduce((total, bucket) => total + bucket.counts[level], 0);
     expect(levels.map(sum)).toEqual([1, 2, 3, 4, 5]);
     expect(histogram.buckets.reduce((total, bucket) => total + bucket.total, 0)).toBe(15);
+  });
+
+  const edge = utc(10, 6, 12);
+  const timestamp = new Date(edge).toISOString();
+  const mixedTimes: EvtxRecord[] = [
+    { ...rec(edge - 1, "Warning", 1), timestamp },
+    { ...rec(null, "Error", 2), timestamp },
+    rec(null, "Error", 3),
+    { ...rec(null, "Error", 4), originKind: "log", timestamp },
+  ];
+
+  it("charts a recovered UTC event without overriding a finite epoch or placing archive text", () => {
+    const histogram = buildHistogram(mixedTimes, "utc");
+    expect(histogram).toMatchObject({ placed: 2, untimed: 1 });
+    expect(histogram.edges).toEqual([edge - SECOND, edge, edge + SECOND]);
+    expect(histogram.buckets.map(b => [b.counts.Warning, b.counts.Error])).toEqual([[1, 0], [0, 1]]);
+  });
+
+  it("keeps the recovered UTC event in the later brush range and out of the untimed count", () => {
+    const input = {
+      records: mixedTimes, selectedChannels: new Set(["System"]), filterLevels: new Set<EvtxLevel>(["Warning", "Error"]),
+      filterEventIds: "", filterSearch: "", scopeRecords: null, timeRange: { startMs: edge, endMs: edge + SECOND },
+    };
+    expect(selectVisibleRecords({ ...input, timeRange: { startMs: edge - SECOND, endMs: edge } }).map(r => r.id)).toEqual([1]);
+    expect(selectVisibleRecords(input).map(r => r.id)).toEqual([2]);
+    // The grid counts both the untimed event and the untimed archived line.
+    expect(countHiddenForWantOfTimestamp(input)).toBe(2);
   });
 
   it("counts a record with no usable timestamp as untimed and in no bucket", () => {

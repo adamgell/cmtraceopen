@@ -16,7 +16,7 @@
  */
 
 import { trimUnicodeWhitespace } from "../../lib/bounded-utf8";
-import type { EvtxRecord } from "./types";
+import type { EvtxFilterRecord, EvtxRecord } from "./types";
 
 // Keep fractional digits separate because Date truncates sub-milliseconds.
 export function instant(raw: string) {
@@ -33,10 +33,16 @@ export function instant(raw: string) {
   return Number.isFinite(minute) ? (minute - offset * 60000) + "/" + m[3] + "/" + (m[4] ?? "").replace(/0+$/, "") : null;
 }
 
-export function submittedEventTime(record: EvtxRecord) {
-  if (record.timestampEpoch !== null) return Number.isFinite(record.timestampEpoch) ? record.timestampEpoch : null;
+export function submittedEventTime(record: Pick<EvtxFilterRecord, "timestampEpoch" | "timestamp" | "originKind">) {
+  const epoch = record.timestampEpoch;
+  if (epoch !== null) return Number.isFinite(epoch) ? epoch : null;
   if (record.originKind === "log") return null;
-  const text = trimUnicodeWhitespace(record.timestamp);
+  return parsedEventTime(record.timestamp);
+}
+
+function parsedEventTime(timestamp: string | undefined) {
+  if (!timestamp) return null;
+  const text = trimUnicodeWhitespace(timestamp);
   const time = instant(text) === null ? NaN : Date.parse(text);
   return Number.isFinite(time) ? time : null;
 }
@@ -52,6 +58,40 @@ export function compareEventTimes(a: number | null, b: number | null): number {
   return a - b;
 }
 
+/** Reuse successful and failed text recovery within one build. */
+export function createEventTimeReader() {
+  let recovered: Map<EvtxRecord, number | null> | undefined;
+  return (record: EvtxRecord) => {
+    if (record.timestampEpoch !== null || record.originKind === "log") return submittedEventTime(record);
+    const cached = recovered?.get(record);
+    if (cached !== undefined) return cached;
+    const at = submittedEventTime(record);
+    (recovered ??= new Map()).set(record, at);
+    return at;
+  };
+}
+
+export function createEventTimeComparator(direction: "asc" | "desc", time = createEventTimeReader()) {
+  let fractions: Map<EvtxRecord, number> | undefined;
+
+  function subMillisecondNanos(record: EvtxRecord) {
+    const cached = fractions?.get(record);
+    if (cached !== undefined) return cached;
+    // A tied row without an epoch already passed strict recovery in time().
+    const digits = extraPrecision(record.timestamp, record.timestampEpoch);
+    const value = Number(digits.slice(0, 6).padEnd(6, "0"));
+    (fractions ??= new Map()).set(record, value);
+    return value;
+  }
+
+  return (a: EvtxRecord, b: EvtxRecord) => {
+    const at = time(a);
+    const bt = time(b);
+    const order = at !== bt || at === null ? compareEventTimes(at, bt) : subMillisecondNanos(a) - subMillisecondNanos(b);
+    return direction === "asc" ? order : -order;
+  };
+}
+
 const pad = (value: number, width = 2) => String(value).padStart(width, "0");
 
 /**
@@ -59,16 +99,17 @@ const pad = (value: number, width = 2) => String(value).padStart(width, "0");
  *
  * Returns an empty string when the source had no more precision to offer, so nothing is invented.
  */
-function extraPrecision(isoTimestamp: string | undefined): string {
+function extraPrecision(isoTimestamp: string | undefined, epochMs: number | null): string {
   if (!isoTimestamp) return "";
   const match = /\.(\d+)/.exec(isoTimestamp);
-  if (!match) return "";
+  if (!match || match[1].length <= 3) return "";
+  if (epochMs !== null) {
+    const text = trimUnicodeWhitespace(isoTimestamp);
+    // Native Windows events can supply an offsetless T-separated UTC stamp alongside the epoch.
+    const stamp = text[10] === "T" && text.endsWith(match[0]) ? text + "Z" : text;
+    if (parsedEventTime(stamp) !== epochMs) return "";
+  }
   return match[1].slice(3);
-}
-
-/** Windows 100 ns ticks within a millisecond, independent of the displayed zone. */
-export function subMillisecondTicks(timestamp: string): number {
-  return Number(extraPrecision(timestamp).slice(0, 4).padEnd(4, "0"));
 }
 
 /**
@@ -107,7 +148,7 @@ export function formatEventTime(
   return (
     `${parts.year}-${pad(parts.month)}-${pad(parts.day)} ` +
     `${pad(parts.hours)}:${pad(parts.minutes)}:${pad(parts.seconds)}.` +
-    `${pad(parts.ms, 3)}${extraPrecision(isoTimestamp)}`
+    `${pad(parts.ms, 3)}${extraPrecision(isoTimestamp, epochMs)}`
   );
 }
 

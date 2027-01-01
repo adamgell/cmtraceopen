@@ -18,7 +18,7 @@
  *   every merge, so an id read now may name another event after the next batch; whoever selects a
  *   record reads `.id` at the moment of the click.
  */
-import { eventIdLabel, eventNameLabel, hasUsableTimestamp, isEventRecord, MISSING_EVENT_ID } from "./evtx-filter";
+import { eventIdLabel, eventNameLabel, isEventRecord, MISSING_EVENT_ID } from "./evtx-filter";
 import {
   HISTOGRAM_STACK_ORDER,
   buildHistogram,
@@ -32,9 +32,11 @@ import {
 } from "./evtx-histogram";
 import { findRecordById, formatCount } from "./evtx-insights-data";
 import {
+  createEventTimeComparator,
+  createEventTimeReader,
   formatEventTime,
   formatTimeRange,
-  subMillisecondTicks,
+  submittedEventTime,
   timeRangeZoneSuffix,
   timeZoneLabel,
   type EvtxTimeZoneMode,
@@ -163,13 +165,15 @@ export function buildSwimlanes(
     return { field, axis, lanes: [], placed: 0, untimed: axis.untimed, keyCount: 0 };
   }
 
+  const time = createEventTimeReader();
+  const compare = createEventTimeComparator("asc", time);
   const idOfKey = new Map<string, number>();
   const keys: string[] = [];
   const keyCounts: number[] = [];
   const keyOfRecord = new Int32Array(records.length).fill(-1);
   for (let index = 0; index < records.length; index += 1) {
     const record = records[index];
-    if (!isEventRecord(record) || !hasUsableTimestamp(record)) continue;
+    if (!isEventRecord(record) || time(record) === null) continue;
     const key = laneKeyOf(record, field);
     let id = idOfKey.get(key);
     if (id === undefined) {
@@ -202,23 +206,24 @@ export function buildSwimlanes(
   for (let index = 0; index < records.length; index += 1) {
     const id = keyOfRecord[index];
     const record = records[index];
-    if (id < 0 || !hasUsableTimestamp(record)) continue;
+    if (id < 0) continue;
+    const at = time(record);
+    if (at === null) continue;
     const lane = laneOfKey[id];
     const position = laneRecords[lane].length;
     if (position > 0 && !unsorted[lane]) {
       const previous = epochs[lane][position - 1];
-      unsorted[lane] = record.timestampEpoch < previous ||
-        (record.timestampEpoch === previous &&
-          subMillisecondTicks(record.timestamp) < subMillisecondTicks(laneRecords[lane][position - 1].timestamp));
+      unsorted[lane] = at < previous ||
+        (at === previous && compare(record, laneRecords[lane][position - 1]) < 0);
     }
-    epochs[lane][position] = record.timestampEpoch;
+    epochs[lane][position] = at;
     levels[lane][position] = LEVEL_SLOT[record.level] ?? 0;
     laneRecords[lane].push(record);
   }
 
   const lanes: SwimlaneLane[] = [];
   for (let lane = 0; lane < laneCount; lane += 1) {
-    if (unsorted[lane]) sortLane(epochs[lane], levels[lane], laneRecords[lane]);
+    if (unsorted[lane]) sortLane(epochs[lane], levels[lane], laneRecords[lane], compare);
     const fractions = new Float64Array(laneSize[lane]);
     const levelCounts = { ...EMPTY_SCENE_COUNTS } as Record<EvtxLevel, number>;
     for (let dot = 0; dot < fractions.length; dot += 1) {
@@ -254,10 +259,12 @@ export function buildSwimlanes(
 }
 
 /** Puts a lane in time order, keeping the arrival order of equal times. */
-function sortLane(epochs: Float64Array, levels: Uint8Array, records: EvtxRecord[]): void {
+function sortLane(
+  epochs: Float64Array, levels: Uint8Array, records: EvtxRecord[],
+  compare: ReturnType<typeof createEventTimeComparator>,
+): void {
   const order = Array.from({ length: records.length }, (_, index) => index).sort(
-    (a, b) => epochs[a] - epochs[b] ||
-      subMillisecondTicks(records[a].timestamp) - subMillisecondTicks(records[b].timestamp) || a - b,
+    (a, b) => epochs[a] - epochs[b] || compare(records[a], records[b]) || a - b,
   );
   const sortedEpochs = Float64Array.from(order, (index) => epochs[index]);
   const sortedLevels = Uint8Array.from(order, (index) => levels[index]);
@@ -407,11 +414,12 @@ export function describeLaneCell(
  * dot in Other still says what it is. `more` is the number of other events within the hit slop.
  */
 export function describeDot(record: EvtxRecord, mode: EvtxTimeZoneMode, more: number): string {
-  if (!hasUsableTimestamp(record)) return "No usable timestamp";
+  const at = submittedEventTime(record);
+  if (at === null) return "No usable timestamp";
   return (
-    `${formatEventTime(record.timestampEpoch, mode, record.timestamp)} · ${record.level} · ` +
+    `${formatEventTime(at, mode, record.timestamp)} · ${record.level} · ` +
     `${eventNameLabel(record, "provider")} ${eventIdLabel(record)} · ${eventNameLabel(record, "channel")} ` +
-    `(${timeZoneLabel(mode, record.timestampEpoch)})` +
+    `(${timeZoneLabel(mode, at)})` +
     (more > 0 ? ` · +${formatCount(more)} more within ${HIT_SLOP_PX} px` : "")
   );
 }

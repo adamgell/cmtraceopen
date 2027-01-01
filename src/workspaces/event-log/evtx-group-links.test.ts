@@ -99,6 +99,19 @@ it.each([
   expect(await links([record, recordFor(2)], [first, peer])).toEqual(new Set(expected));
 });
 
+it.each([
+  ["matching UTC", new Date(T0 + 1_000).toISOString(), [1, 2]],
+  ["one millisecond later", new Date(T0 + 1_001).toISOString(), []],
+  ["unknown offset", new Date(T0 + 1_000).toISOString().replace("Z", "-00:00"), []],
+  ["missing time", "", []],
+] as const)("checks a placed Windows endpoint without an epoch against %s", async (_, timestamp, expected) => {
+  const records = [{ ...recordFor(1), timestampEpoch: null, timestamp }, recordFor(2)];
+  const { status, page } = session();
+  page.items.forEach(({ origin }, inputOrdinal) => Object.assign(origin, { inputOrdinal }));
+  const pairs = await loadGroupedPairs(records, status, page, () => false);
+  expect(gridIds(groupedLinkedRecords(pairs))).toEqual(new Set(expected));
+});
+
 it("does not redirect an endpoint from a contradictory input ordinal to a field match", async () => {
   const item = eventItem(1, T0 + 1_000);
   Object.assign(item.origin, { inputOrdinal: 1 });

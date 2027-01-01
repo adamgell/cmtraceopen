@@ -239,6 +239,17 @@ describe("EvtxGroupedTable: summary table (spec 8.8)", () => {
     expect(itemRows()).toHaveLength(0);
   });
 
+  it("shows recovered Windows UTC time and its original precision in the expanded row", () => {
+    const recovered = rec({ timestampEpoch: null, timestamp: "2026-10-06T23:59:58.1234567Z", message: "recovered" });
+    const missing = rec({ timestampEpoch: null, message: "untimed" });
+    renderTable({ result: summaries([recovered, missing], { sourceMode: "files", timeWindow: "all" }) });
+    expect.soft(groupRows()[0]).toHaveTextContent("2026-10-06 23:59:58");
+    fireEvent.click(disclosure(/^Event ID 7036/));
+    expect(itemRows()[0]).toHaveTextContent("recovered");
+    expect.soft(itemRows()[0]).toHaveTextContent("2026-10-06 23:59:58.1234567");
+    expect(itemRows()[1]).toHaveTextContent("No timestamp");
+  });
+
   it("styles an expanded group row with Background3 and 600 weight", () => {
     renderTable();
     const row = () => requireValue([...groupRows()].find((r) => r.dataset.groupValue === "7036"));

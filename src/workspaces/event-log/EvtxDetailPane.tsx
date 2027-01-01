@@ -32,7 +32,7 @@ import {
   evtxRailTabId,
   useEvtxLayoutStore,
 } from "./evtx-layout-store";
-import { renderedRecords, sortForGrid } from "./evtx-row-order";
+import { renderedRecords } from "./evtx-row-order";
 import { useRailTextColors } from "./evtx-rail-text";
 import {
   buildSameIdSeries,
@@ -44,7 +44,7 @@ import {
   recordDetailsLabel,
 } from "./evtx-insights-data";
 import { columnValue } from "./evtx-columns";
-import { hasUsableTimestamp } from "./evtx-filter";
+import { sortRecords } from "./evtx-filter";
 import { formatEventTime } from "./evtx-time";
 import { useEvtxVisualTokens } from "./evtx-visual-tokens";
 import { EVTX_TIME_WINDOW_LABELS, type DiagnosisFinding, type EvtxRecord } from "./types";
@@ -166,7 +166,7 @@ export function EvtxDetailPane({
     if (activeView === "grouped") return navigationRecords;
     if (navigationRecords.length === 0) return NO_RECORDS;
     return renderedRecords(
-      sortForGrid(navigationRecords, sortField, sortDirection),
+      sortRecords(navigationRecords, sortField, sortDirection),
       groupBy,
       activeView === "table" ? collapsedGroups : new Set<string>(),
       timeZoneMode,
@@ -270,6 +270,7 @@ export function EvtxDetailPane({
     );
   }
 
+  const displayedTime = columnValue(record, "timestamp", timeZoneMode);
   const markerAddressable = isEvtxMarkerAddressable(record);
   const level = visuals.levels[record.level];
   const LevelIcon = level.RailIcon;
@@ -493,11 +494,7 @@ export function EvtxDetailPane({
               }}
             >
               <span style={{ fontFamily: tokens.fontFamilyNumeric }}>
-                {hasUsableTimestamp(record)
-                  ? formatEventTime(record.timestampEpoch, timeZoneMode, record.timestamp)
-                  : !isWindowsEvent(record) && record.timestamp.trim()
-                    ? record.timestamp
-                    : "Time unavailable"}
+                {displayedTime.trim() ? displayedTime : "Time unavailable"}
               </span>
               {` · ${record.computer}`}
             </div>

@@ -21,7 +21,7 @@ import {
   type EvtxColumnId,
 } from "./evtx-columns";
 import { isEvtxFileName } from "./evtx-channel-order";
-import { compareEventTimes, eventDateKey, type EvtxTimeZoneMode } from "./evtx-time";
+import { createEventTimeComparator, eventDateKey, submittedEventTime, type EvtxTimeZoneMode } from "./evtx-time";
 import {
   parseFieldQuery,
   type EvtxFieldQuery,
@@ -127,12 +127,10 @@ export function sortRecords(
   field: EvtxSortField,
   direction: EvtxSortDirection
 ): EvtxRecord[] {
+  if (field === "time") return [...records].sort(createEventTimeComparator(direction));
   return [...records].sort((a, b) => {
     let comparison = 0;
     switch (field) {
-      case "time":
-        comparison = compareEventTimes(a.timestampEpoch, b.timestampEpoch);
-        break;
       case "eventId":
         comparison = compareEventIds(a, b);
         break;
@@ -333,12 +331,12 @@ export function hasUsableTimestamp<T extends Pick<EvtxFilterRecord, "timestampEp
  * Whether a record lies inside the range. A record with no usable timestamp lies in no range: it
  * cannot be shown to be inside one.
  */
-export function isWithinTimeRange(record: Pick<EvtxFilterRecord, "timestampEpoch">, range: EvtxTimeRange): boolean {
-  return (
-    hasUsableTimestamp(record) &&
-    record.timestampEpoch >= range.startMs &&
-    record.timestampEpoch < range.endMs
-  );
+export function isWithinTimeRange(
+  record: Pick<EvtxFilterRecord, "timestampEpoch" | "timestamp" | "originKind">,
+  range: EvtxTimeRange,
+): boolean {
+  const at = submittedEventTime(record);
+  return at !== null && at >= range.startMs && at < range.endMs;
 }
 
 export const DEFAULT_QUICK_FILTER: EvtxQuickFilter = {
@@ -805,8 +803,8 @@ export function recordMatchesVisibleFilter<T extends EvtxFilterRecord>(
   if (input.scopeRecords !== null && !input.scopeRecords.has(record)) return false;
   if (input.timeRange !== null && !isWithinTimeRange(record, input.timeRange)) return false;
   if (
-    input.timeWindow &&
-    !isWithinTimeWindow(record.timestampEpoch, input.timeWindow, input.nowEpoch)
+    input.timeWindow && input.timeWindow !== "all" &&
+    !isWithinTimeWindow(submittedEventTime(record), input.timeWindow, input.nowEpoch)
   ) {
     return false;
   }
@@ -954,7 +952,7 @@ export function countHiddenForWantOfTimestamp(input: VisibleRecordsInput): numbe
   // The records without a usable timestamp first, then every other criterion on only those: the
   // criteria are per record, so this is the count of running them all and keeping the untimed, at
   // the cost of a cheap pass over the loaded records and the full predicate over the few.
-  const untimed = input.records.filter((record) => !hasUsableTimestamp(record));
+  const untimed = input.records.filter((record) => submittedEventTime(record) === null);
   if (untimed.length === 0) return 0;
   return selectVisibleRecords({ ...input, records: untimed, timeRange: null }).length;
 }
@@ -1020,12 +1018,10 @@ function groupValue(
       return eventNameLabel(record, field);
     case "eventId":
       return isEventRecord(record) ? eventIdLabel(record) : "(no Event ID)";
-    case "day":
-      // The same zone the timestamps are displayed in, so an event never appears under a day that
-      // disagrees with the time printed beside it.
-      return record.timestampEpoch === null
-        ? "(no absolute date)"
-        : eventDateKey(record.timestampEpoch, timeZone);
+    case "day": {
+      const at = submittedEventTime(record);
+      return at === null ? "(no absolute date)" : eventDateKey(at, timeZone);
+    }
   }
 }
 
