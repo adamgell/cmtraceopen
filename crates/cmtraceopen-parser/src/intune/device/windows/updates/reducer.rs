@@ -750,6 +750,7 @@ fn assess_effective_source(
     let mut configured_evidence = Vec::new();
     let mut use_wu_server = LatestSource::default();
     let mut policy_driven = BTreeMap::<String, LatestSource>::new();
+    let mut service_url = LatestSource::default();
     let mut service_urls = Vec::new();
 
     for observation in policy_observations {
@@ -763,13 +764,22 @@ fn assess_effective_source(
             continue;
         };
         let setting = observation.setting_id.as_deref().unwrap_or_default();
-        if setting.eq_ignore_ascii_case(UPDATE_SERVICE_URL_VALUE) {
+        let registry_value = |name: &str| {
+            observation.signal == PolicySignal::EffectiveSource
+                && setting.eq_ignore_ascii_case(name)
+        };
+        if registry_value(UPDATE_SERVICE_URL_VALUE) {
+            let previous = service_url.instant;
+            service_url.observe(&observation.context, source);
+            if previous != service_url.instant {
+                service_urls.clear();
+            }
             service_urls.push(observation.context.evidence_ref.clone());
             continue;
         }
-        if setting.eq_ignore_ascii_case(USE_WU_SERVER_VALUE) {
+        if registry_value(USE_WU_SERVER_VALUE) {
             use_wu_server.observe(&observation.context, source);
-        } else if !setting.eq_ignore_ascii_case(WSUS_SERVER_VALUE) {
+        } else if !registry_value(WSUS_SERVER_VALUE) {
             let node = observation.setting_uri.as_deref().unwrap_or(setting);
             policy_driven
                 .entry(node.trim().trim_start_matches('\\').to_ascii_lowercase())
@@ -782,7 +792,7 @@ fn assess_effective_source(
     let disputes = policy_observations.iter().filter(|observation| {
         matches!(
             observation.signal,
-            PolicySignal::Conflict | PolicySignal::DeliveryFailed
+            PolicySignal::Conflict | PolicySignal::DeliveryFailed | PolicySignal::UnsupportedValue
         ) || (observation.signal == PolicySignal::Applied
             && observation.event_id.is_none()
             && observation.source.is_none())
@@ -803,6 +813,8 @@ fn assess_effective_source(
     for &(key, name, context) in invalid_registry_selectors {
         if name.eq_ignore_ascii_case(USE_WU_SERVER_VALUE) {
             use_wu_server.dispute_selector(context);
+        } else if name.eq_ignore_ascii_case(UPDATE_SERVICE_URL_VALUE) {
+            service_url.dispute_selector(context);
         } else if let Some(selector) =
             policy_driven.get_mut(&format!("{key}\\{name}").to_ascii_lowercase())
         {
@@ -826,7 +838,7 @@ fn assess_effective_source(
                 })
             });
             match agreed {
-                Some(UpdateSource::Wsus) if service_urls.is_empty() => None,
+                Some(UpdateSource::Wsus) if service_url.source.is_none() => None,
                 Some(UpdateSource::Wsus) => {
                     configured_evidence.extend(service_urls);
                     Some(UpdateSource::Wsus)

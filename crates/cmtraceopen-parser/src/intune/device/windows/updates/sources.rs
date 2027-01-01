@@ -783,7 +783,9 @@ pub fn classify_setting_report(report: &NormalizedSettingReport) -> Option<Polic
         error: report.error.clone(),
         event_id: None,
         source: match report.value.as_deref() {
-            Some(value) if !disputed_application => source_hint_from_value(node, value),
+            Some(value) if !disputed_application && signal != PolicySignal::UnsupportedValue => {
+                source_hint_from_value(node, value)
+            }
             _ => None,
         },
         named_data: report.named_data.clone(),
@@ -813,7 +815,20 @@ pub(super) fn registry_selector(registry: &IntuneRegistryProvenance) -> Option<(
         && POLICY_DRIVEN_SOURCE_VALUES
             .iter()
             .any(|candidate| candidate.eq_ignore_ascii_case(name));
-    (switch || driven).then_some((key, name))
+    let endpoint = key.eq_ignore_ascii_case(POLICY_MANAGER_UPDATE_KEY)
+        && name.eq_ignore_ascii_case(UPDATE_SERVICE_URL_VALUE);
+    (switch || driven || endpoint).then_some((key, name))
+}
+
+fn has_service_host(value: &str) -> bool {
+    static CELL: OnceLock<Regex> = OnceLock::new();
+    CELL.get_or_init(|| {
+        Regex::new(
+            r"(?i)^https?://(?:[a-z0-9][a-z0-9.-]*|\[[0-9a-f:.]+\])(?::[0-9]+)?(?:[/?#]\S*)?$",
+        )
+        .unwrap()
+    })
+    .is_match(value)
 }
 
 /// Classify one registry fact into a policy observation.
@@ -831,19 +846,17 @@ pub fn classify_registry_fact(fact: &UpdateRegistryFact) -> Option<PolicyObserva
         && !value.trim().is_empty()
     {
         Some(UpdateSource::Wsus)
-    } else if registry_selector(registry).is_some() {
-        // The AU switch and the per-class selectors use the same encoding.
-        // `UseWUServer=0` leaves any configured WSUS server URL inert.
+    } else if let Some((_, name)) = registry_selector(registry) {
         match value.trim() {
+            endpoint if name.eq_ignore_ascii_case(UPDATE_SERVICE_URL_VALUE) => {
+                has_service_host(endpoint).then_some(UpdateSource::Wsus)
+            }
+            // The AU switch and the per-class selectors use the same encoding.
+            // `UseWUServer=0` leaves any configured WSUS server URL inert.
             "0" => Some(UpdateSource::WindowsUpdateForBusiness),
             "1" => Some(UpdateSource::Wsus),
             _ => None,
         }
-    } else if key.eq_ignore_ascii_case(POLICY_MANAGER_UPDATE_KEY)
-        && value_name.eq_ignore_ascii_case(UPDATE_SERVICE_URL_VALUE)
-        && !value.trim().is_empty()
-    {
-        Some(UpdateSource::Wsus)
     } else {
         None
     }?;

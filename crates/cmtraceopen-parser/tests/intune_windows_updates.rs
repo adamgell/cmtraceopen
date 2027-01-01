@@ -2329,11 +2329,97 @@ fn policy_manager_wsus_requires_both_the_selector_and_service_url() {
     );
     assert_eq!(assess(vec![public, url.clone()]), public_result);
     assert_eq!(
-        [assess(vec![url]), assess(vec![managed])],
+        [assess(vec![url.clone()]), assess(vec![managed.clone()])],
         [(None, None), (None, None)],
         "neither an endpoint nor a WSUS selector establishes redirection alone"
     );
+
+    url.context.source_timestamp = single_install_event().events[0]
+        .context
+        .source_timestamp
+        .clone();
+    let populated = url.value.clone();
+    for cleared in [None, Some("  ".to_owned())] {
+        bundle.registry_facts = vec![managed.clone()];
+        for (id, second, value, active) in [
+            ("initial-url", 0, populated.clone(), true),
+            ("cleared-url", 1, cleared, false),
+            ("tied-url", 1, populated.clone(), false),
+            ("restored-url", 2, populated.clone(), true),
+        ] {
+            url.context.evidence_ref.evidence_id = id.into();
+            let time = url.context.source_timestamp.as_mut().unwrap();
+            time.raw_text = format!("2026-07-31T01:00:0{second}Z");
+            time.normalized_utc = Some(time.raw_text.clone());
+            url.value = value;
+            bundle.registry_facts.push(url.clone());
+            for _ in 0..2 {
+                let snapshot = analyze_fixture(&bundle);
+                let source = &snapshot.policy_chain.effective_source;
+                assert_eq!(source.scanned, None);
+                assert_eq!(
+                    source.configured,
+                    active.then_some(UpdateSource::Wsus),
+                    "{id}"
+                );
+                assert_eq!(source.matches_expectation, active.then_some(false));
+                assert_eq!(
+                    snapshot
+                        .findings
+                        .iter()
+                        .any(|f| f.finding_id.ends_with("/effective-source-mismatch")),
+                    active
+                );
+                assert!(!source
+                    .configured_evidence
+                    .iter()
+                    .any(|e| e.evidence_id == "cleared-url"));
+                if active {
+                    assert!(source
+                        .configured_evidence
+                        .contains(&url.context.evidence_ref));
+                }
+                bundle.registry_facts.reverse();
+            }
+        }
+    }
 }
+
+#[test]
+fn a_hostless_policy_manager_service_url_cannot_establish_wsus() {
+    use cmtraceopen_parser::intune::device::windows::updates::{
+        POLICY_MANAGER_UPDATE_KEY, UPDATE_SERVICE_URL_VALUE,
+    };
+
+    let scenario = "policy-applied-update-installed-no-observed-restart";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut bundle = build_bundle(scenario, &manifest);
+    bundle.events.clear();
+    let mut managed = bundle.registry_facts[0].clone();
+    managed.context.provenance.registry.as_mut().unwrap().key = POLICY_MANAGER_UPDATE_KEY.into();
+    managed.value = Some("1".into());
+    let mut url = managed.clone();
+    url.context.evidence_ref.evidence_id = "hostless-url".into();
+    url.context.provenance.registry.as_mut().unwrap().value_name =
+        Some(UPDATE_SERVICE_URL_VALUE.into());
+    url.value = Some("https://".into());
+    let invalid = url.context.evidence_ref.clone();
+    bundle.registry_facts = vec![managed, url];
+    for _ in 0..2 {
+        let snapshot = analyze_fixture(&bundle);
+        let source = &snapshot.policy_chain.effective_source;
+        assert_eq!(source.scanned, None);
+        assert_eq!(source.configured, None);
+        assert_eq!(source.matches_expectation, None);
+        assert!(!source.configured_evidence.contains(&invalid));
+        assert!(!snapshot
+            .findings
+            .iter()
+            .any(|f| f.finding_id.ends_with("/effective-source-mismatch")));
+        bundle.registry_facts.reverse();
+    }
+}
+
 #[test]
 fn a_wsus_url_alone_does_not_establish_active_redirection() {
     use cmtraceopen_parser::intune::device::windows::updates::{
@@ -2568,6 +2654,42 @@ fn assert_disputed_selector_retry(value: &str) {
 }
 
 #[test]
+fn a_later_unsupported_selector_preserves_the_finding_and_blocks_a_stale_choice() {
+    use cmtraceopen_parser::intune::device::windows::updates::NAMED_UNSUPPORTED_VALUE;
+    use cmtraceopen_parser::intune::normalized::NormalizedSettingOutcome::{Conflict, Failed};
+
+    for outcome in [Failed, Conflict] {
+        let mut bundle = selector_retry_bundle();
+        let report = &mut bundle.setting_reports[0];
+        report.outcome = outcome;
+        report.context.evidence_ref.evidence_id = "unsupported-selector".into();
+        report.named_data.push(IntuneNamedValue {
+            name: NAMED_UNSUPPORTED_VALUE.into(),
+            value: "true".into(),
+        });
+        let time = report.context.source_timestamp.as_mut().unwrap();
+        time.raw_text = "2026-07-31T02:00:00Z".into();
+        time.normalized_utc = Some(time.raw_text.clone());
+        for _ in 0..2 {
+            let snapshot = analyze_fixture(&bundle);
+            assert_eq!(
+                snapshot.policy_chain.state,
+                PolicyChainState::UnsupportedValue
+            );
+            assert_eq!(
+                cited_evidence(
+                    &snapshot,
+                    &format!("{POLICY_FINDING_PREFIX}/unsupported-value")
+                ),
+                ["unsupported-selector"]
+            );
+            bundle.setting_reports.reverse();
+        }
+        assert_retry_selector(bundle, false);
+    }
+}
+
+#[test]
 fn opposing_unsupported_markers_on_a_later_failure_block_a_stale_selector() {
     use cmtraceopen_parser::intune::device::windows::updates::NAMED_UNSUPPORTED_VALUE;
 
@@ -2673,20 +2795,49 @@ fn a_later_informational_selector_preserves_the_applied_choice() {
 fn a_later_capped_applied_selector_can_only_veto_the_earlier_choice() {
     use cmtraceopen_parser::intune::normalized::NormalizedSettingOutcome;
 
-    assert_later_capped_selector(NormalizedSettingOutcome::Applied);
+    assert_later_capped_selector(NormalizedSettingOutcome::Applied, None);
 }
 
 #[test]
 fn a_later_capped_conflict_selector_can_only_veto_the_earlier_choice() {
     use cmtraceopen_parser::intune::normalized::NormalizedSettingOutcome;
 
-    assert_later_capped_selector(NormalizedSettingOutcome::Conflict);
+    assert_later_capped_selector(NormalizedSettingOutcome::Conflict, None);
+}
+
+#[test]
+fn a_csp_selector_with_use_wu_server_id_remains_subject_to_conflict() {
+    use cmtraceopen_parser::intune::normalized::NormalizedSettingOutcome;
+
+    assert_later_capped_selector(NormalizedSettingOutcome::Conflict, Some("UseWUServer"));
+}
+
+#[test]
+fn a_csp_selector_with_wu_server_id_remains_subject_to_conflict() {
+    use cmtraceopen_parser::intune::normalized::NormalizedSettingOutcome;
+
+    assert_later_capped_selector(NormalizedSettingOutcome::Conflict, Some("WUServer"));
+}
+
+#[test]
+fn a_csp_selector_with_service_url_id_remains_subject_to_conflict() {
+    use cmtraceopen_parser::intune::normalized::NormalizedSettingOutcome;
+
+    assert_later_capped_selector(NormalizedSettingOutcome::Conflict, Some("UpdateServiceUrl"));
 }
 
 fn assert_later_capped_selector(
     outcome: cmtraceopen_parser::intune::normalized::NormalizedSettingOutcome,
+    setting_id: Option<&str>,
 ) {
     let mut bundle = selector_retry_bundle();
+    for report in &mut bundle.setting_reports {
+        report.setting_id = setting_id.map(str::to_owned);
+    }
+    let mut control = bundle.clone();
+    control.setting_reports.remove(0);
+    assert_retry_selector(control, true);
+
     let report = &mut bundle.setting_reports[0];
     report.outcome = outcome;
     report.error = None;
