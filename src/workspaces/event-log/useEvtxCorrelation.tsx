@@ -417,11 +417,14 @@ interface SessionCache extends RevisionEvidence {
 function rememberVerifiedFields(cache: SessionCache, ordinal: number) {
   const claim = cache.positionClaims.get(ordinal);
   const owner = cache.owners.get(ordinal);
-  if (!claim || owner?.kind !== "placed" || owner.archiveTimestampMs !== undefined || owner.id !== claim.stableId) return false;
+  if (!claim || owner?.kind === "archive" || owner?.archiveTimestampMs !== undefined ||
+      (owner && owner.id !== claim.stableId)) return false;
   const id = claim.stableId;
   const cited = cache.counts?.pagedClaims?.get(id);
   const record = cache.counts?.inputRecords[ordinal];
   const submitted = record?.originKind === "log" ? undefined : record;
+  // A shorter page can replace a verified untimed preview before the ownership pass runs.
+  if (!owner && (!submitted || submittedEventTime(submitted) !== null)) return false;
   if (submitted && cited) rememberSubmittedConflicts(cache.conflictingFields, ordinal, submitted, cited);
   // A short read can be contradicted by verified positions, but supplies no authoritative claims.
   const partial = cache.counts?.pagedClaims === undefined && cache.counts?.linkPartners.has(id) === true;
@@ -575,10 +578,44 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
         timedLogPositions: options.inputRecords ? options.timedLogPositions ?? new Map() : undefined,
       };
     }
+    const pageMatches = key !== null && status !== null && initialPage !== null &&
+      matchesCorrelationPage(status, initialPage);
     const cached = cacheRef.current;
     const needsPage = initialPage !== null && initialPage.edgesPreview.length !== initialPage.totalEdges &&
       !(cached?.page === initialPage && cached.key === key && cached.edges?.complete);
     const idle = !enabled || (options.allowEdgePaging === false && needsPage);
+    // A preview can establish a veto even when this consumer cannot page the edges.
+    if (pageMatches && revisionRef.current) {
+      const evidence = revisionRef.current;
+      const priorIds = evidence.identityConflictIds.size;
+      const priorAmbiguities = evidence.ambiguousPositionIds.size;
+      const cited = cached?.key === key && cached.counts?.inputRecords === options.inputRecords
+        ? cached.counts?.pagedClaims : undefined;
+      let fieldsChanged = false;
+      for (const { origin } of initialPage.unplacedPreview) {
+        if (origin.kind !== "event") continue;
+        if (origin.identityConflicts?.length) evidence.identityConflictIds.add(origin.stableId);
+        const ordinal = origin.inputOrdinal;
+        if (!status.totalEdges) continue;
+        if (ordinal === undefined) {
+          if (!evidence.identityConflictIds.has(origin.stableId) &&
+              rememberUnpositionedFields(evidence.competingCitations, origin)) fieldsChanged = true;
+          continue;
+        }
+        const record = options.inputRecords?.[ordinal];
+        if (!record || record.originKind === "log" || submittedEventTime(record) !== null ||
+            soleRecordForOrigin(origin, buildOriginIndex([record], options.inputRecords)) !== record) continue;
+        const fields = evidence.conflictingFields;
+        const prior = fields.get(ordinal);
+        rememberSubmittedConflicts(fields, ordinal, record, origin);
+        rememberVerifiedPosition(evidence, origin, fields, cited);
+        const expected = cited?.get(origin.stableId);
+        if (expected) rememberSubmittedConflicts(fields, ordinal, record, expected);
+        if (fields.get(ordinal) !== prior) fieldsChanged = true;
+      }
+      if (fieldsChanged || evidence.identityConflictIds.size !== priorIds ||
+          evidence.ambiguousPositionIds.size !== priorAmbiguities) publishLinkDisputes(evidence);
+    }
     if (cached?.detail && (idle || !needItems)) {
       const { scan, gaps } = cached.detail;
       if (scan.stoppedBy === "error" || gaps.sourceLoadFailed || gaps.sourcePageRejected) {
@@ -781,7 +818,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
     };
     // Record conflicting positions before a shorter retry can replace this preview.
     let previewDuplicates: ReadonlySet<string> | undefined;
-    if (matchesCorrelationPage(status, initialPage)) {
+    if (pageMatches) {
       rememberIdentityConflicts(initialPage.items, true);
       const conflicts = conflictingOriginIds(
         initialPage.items, preview, [], undefined, cache.disputedOrdinals, cache.owners, options.inputRecords,
