@@ -109,6 +109,8 @@ export interface CorrelationChainEdge {
   candidateIds: string[];
   /** Rows validated against their own observation before pair reduction. */
   evidence: CorrelationEvidenceRow[];
+  /** Complete observations when the merged evidence alone cannot identify their original keys. */
+  observations?: PairedObservation[];
 }
 
 export interface CorrelationChain {
@@ -123,6 +125,7 @@ export interface CorrelationChain {
   unresolvedMemberIds: string[];
   /** Total members, resolved and unresolved. Drives the "{n} entries" label and the row order. */
   memberCount: number;
+  rejectedEvidence?: boolean;
   edges: CorrelationChainEdge[];
   keys: TimelineCorrelationKey[];
   evidence: CorrelationEvidenceRow[];
@@ -142,6 +145,8 @@ export interface CorrelationLinkedPair {
   right: string;
   /** The reduced label of this pair, after every observation of it was combined. */
   strength: "exact" | "candidate";
+  /** Resolved pairs retain both endpoint citations from each supporting observation at this strength. */
+  endpointObservations?: readonly (readonly CorrelationEvidenceRow[])[];
 }
 
 export interface CorrelationChainModel {
@@ -214,6 +219,8 @@ function isLinking(
 
 /** One reduced relation: every observation of one ordered pair, combined. */
 interface Relation extends CorrelationChainEdge {
+  rejectedEvidence?: boolean;
+  endpointObservations?: CorrelationLinkedPair["endpointObservations"];
   gaps: TimelineCoverageGap[];
 }
 
@@ -315,6 +322,7 @@ function classifyTimelineEdge(edge: TimelineCorrelationEdge): Relation {
         : [],
   };
   relation.evidence = evidenceForEdge(relation);
+  if (relation.evidence.length !== edge.evidence.length) relation.rejectedEvidence = true;
   return relation;
 }
 
@@ -342,6 +350,27 @@ function uniqueSortedStrings(values: Iterable<string>): string[] {
   return [...new Set(values)].sort(compareStrings);
 }
 
+function citesBothEndpoints(r: Relation) {
+  return !r.rejectedEvidence && r.evidence.some((row) => row.originId === r.left) &&
+    r.evidence.some((row) => row.originId === r.right);
+}
+
+/** Veto evidence for lookup pages before both endpoint items have been resolved. */
+export function* supportedEndpointRows(edges: readonly TimelineCorrelationEdge[], pairs: readonly CorrelationLinkedPair[] = groupRelations(edges).links) {
+  const strengths = new Map(pairs.map(({ left, right, strength }) => [keyOf(left, right), strength] as const));
+  for (const edge of edges) {
+    const { left, right } = orderEndpoints(edge.fromId, edge.toId);
+    if (right === null || strengths.get(keyOf(left, right)) !== timelineEdgeStrength(edge)) continue;
+    const observation = classifyTimelineEdge(edge);
+    if (citesBothEndpoints(observation)) yield* observation.evidence;
+  }
+}
+
+interface PairedObservation {
+  key: TimelineCorrelationKey;
+  rows: CorrelationEvidenceRow[];
+}
+
 function combine(relations: readonly Relation[]): Relation {
   const first = relations[0] as Relation;
   let strength = first.strength;
@@ -350,10 +379,28 @@ function combine(relations: readonly Relation[]): Relation {
       strength = relation.strength;
     }
   }
+  // Each observation was filtered against its own key. Keep both citations together.
+  const proofs: CorrelationEvidenceRow[][] = [];
+  const mixed: PairedObservation[] = [];
+  if (isLinking(strength)) {
+    for (const r of relations) {
+      const [key] = r.keys;
+      if (!key || r.strength !== strength || !citesBothEndpoints(r)) continue;
+      proofs.push(r.evidence);
+      if (relations.length > 1) mixed.push({ key, rows: r.evidence });
+    }
+  }
+  const observations = mixed.length < 2 ? mixed : uniqueSorted(mixed, ({ key, rows }) =>
+    JSON.stringify([relationKeyId(key), ...rows.map(evidenceId).sort(compareStrings)]));
   return {
+    ...(observations.length && (observations.length > 1 || proofs.length !== relations.length)
+      ? { observations } : {}),
     left: first.left,
     right: first.right,
     strength,
+    ...(isLinking(strength) && proofs.length === 0 ? { rejectedEvidence: true } : {}),
+    ...(proofs.length ? { endpointObservations: proofs.length === 1 ? proofs :
+      uniqueSorted(proofs, (rows) => JSON.stringify(rows.map(evidenceId).sort(compareStrings))) } : {}),
     candidateIds: uniqueSortedStrings(relations.flatMap((r) => r.candidateIds)),
     // Each observation's evidence was validated against its own key before reduction.
     ...(isLinking(strength) && relations.some((r) => r.evidence.length === 0)
@@ -371,6 +418,38 @@ function combine(relations: readonly Relation[]): Relation {
       relations.flatMap((r) => r.gaps),
       gapId,
     ),
+  };
+}
+
+/** Project a verified chain without changing the shared report or screen evidence. */
+export function projectChainEvidence(
+  chain: CorrelationChain, vetoed: (row: CorrelationEvidenceRow) => boolean,
+): CorrelationChain | null {
+  let edges: CorrelationChainEdge[] | undefined;
+  for (const [index, edge] of chain.edges.entries()) {
+    if (!edge.observations) {
+      if (!edge.evidence.length || edge.evidence.some(vetoed)) return null;
+      continue;
+    }
+    const blocked = new Set<string>();
+    for (const { rows } of edge.observations) {
+      for (const row of rows) {
+        if (vetoed(row)) blocked.add(keyOf(row.originId, row.field));
+      }
+    }
+    const observations = edge.observations.filter(({ rows }) =>
+      rows.every(row => !blocked.has(keyOf(row.originId, row.field))));
+    if (!observations.length) return null;
+    const keys = uniqueSorted(observations.map(o => o.key), relationKeyId);
+    const evidence = uniqueSorted(observations.flatMap(o => o.rows), evidenceId);
+    if (keys.length === edge.keys.length && evidence.length === edge.evidence.length) continue;
+    edges ??= chain.edges.slice();
+    edges[index] = { ...edge, observations, keys, supportedKeys: keys, evidence };
+  }
+  if (!edges) return chain;
+  return { ...chain, edges,
+    keys: uniqueSorted(edges.flatMap(edge => edge.keys), relationKeyId),
+    evidence: uniqueSorted(edges.flatMap(edge => edge.evidence), evidenceId),
   };
 }
 
@@ -598,12 +677,14 @@ function toRow(
     memberIds: resolved,
     unresolvedMemberIds: unresolved,
     memberCount: all.length,
+    ...(isLinking(strength) && relations.some(r => r.rejectedEvidence) ? { rejectedEvidence: true } : {}),
     edges: relations.map((relation) => ({
       left: relation.left,
       right: relation.right,
       strength: relation.strength,
       keys: relation.keys,
       ...(relation.supportedKeys && { supportedKeys: relation.supportedKeys }),
+      ...(relation.observations && { observations: relation.observations }),
       candidateIds: relation.candidateIds,
       evidence: relation.evidence,
     })),
@@ -781,7 +862,10 @@ export function buildCorrelationChains(
       : 0,
     counts,
     // `links` is already one relation per pair and in pair-key order; this is the uncapped list.
-    linkedPairs: links.map(({ left, right, strength }) => ({ left, right, strength })),
+    linkedPairs: links.map(({ left, right, strength, endpointObservations }) => ({
+      left, right, strength,
+      ...(endpointObservations && itemsById.has(left) && itemsById.has(right) ? { endpointObservations } : {}),
+    })),
     ignoredRelationCount,
   };
 }

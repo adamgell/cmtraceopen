@@ -1564,14 +1564,46 @@ describe("linkedPairs, the uncapped reduced pair list the links index counts fro
     expect(pairsOf(model)).toEqual(["a+b:exact", "b+c:exact", "c+d:candidate"]);
   });
 
-  it("is not trimmed by the 100 row render cap, which trims chains only", () => {
+  it("requires both endpoints on one observation's own key at the reduced strength", () => {
+    const key = { kind: "activityId", value: "A" } as const;
+    const proof = (originId: string, value = key.value as string) => ({ originId, field: key.kind, value });
+    const timelineEdges = [
+      tEdge("e1", "a", "b", "exact", { key, evidence: [proof("a")] }),
+      tEdge("e2", "b", "a", "exact", { key, evidence: [proof("b")] }),
+      tEdge("e3", "c", "d", "exact", { key, evidence: [proof("c"), proof("d")] }),
+      tEdge("e4", "d", "c", "candidate", { key, evidence: [proof("d")] }),
+      tEdge("e5", "e", "f", "exact", { key, evidence: [proof("e"), proof("f", "B")] }),
+      tEdge("e6", "g", "h", "exact", { key, evidence: [proof("g"), proof("h")] }),
+    ];
+    const items = ["a", "b", "c", "d", "e", "f", "g", "h"].map((id, i) => eventItem(id, i));
+    expect(build({ items, timelineEdges }).linkedPairs).toStrictEqual([
+      { left: "a", right: "b", strength: "exact" },
+      { left: "c", right: "d", strength: "candidate" },
+      { left: "e", right: "f", strength: "exact" },
+      { left: "g", right: "h", strength: "exact", endpointObservations: [[proof("g"), proof("h")]] },
+    ]);
+    expect(build({ timelineEdges }).linkedPairs.find((pair) => pair.left === "g")).toStrictEqual({
+      left: "g", right: "h", strength: "exact",
+    });
+  });
+
+  it("keeps supported candidate pairs beyond the 100 row render cap", () => {
     const pairs = CORRELATION_CHAIN_RENDER_LIMIT + 50;
     const edges = Array.from({ length: pairs }, (_, i) =>
       tEdge(`e${i}`, `l${String(i).padStart(4, "0")}`, `r${String(i).padStart(4, "0")}`, "exact"),
     );
-    const model = build({ timelineEdges: edges });
+    const evidence = [
+      { originId: "x", field: "activityId", value: "key-weak" },
+      { originId: "y", field: "relatedActivityId", value: "key-weak" },
+    ];
+    edges.push(tEdge("weak", "x", "y", "candidate", { evidence }));
+    const model = build({ items: [eventItem("x", 1), eventItem("y", 2)], timelineEdges: edges });
     expect(model.chains).toHaveLength(CORRELATION_CHAIN_RENDER_LIMIT);
-    expect(model.linkedPairs).toHaveLength(pairs);
+    expect(model.chains.every((chain) => chain.strength === "exact")).toBe(true);
+    expect(model.linkedPairs).toHaveLength(pairs + 1);
+    expect(model.linkedPairs.find((pair) => pair.left === "x")).toStrictEqual({
+      left: "x", right: "y", strength: "candidate", endpointObservations: [evidence],
+    });
   });
 
   it("leaves out a pair that any observation labelled ambiguous or coverage blocked", () => {

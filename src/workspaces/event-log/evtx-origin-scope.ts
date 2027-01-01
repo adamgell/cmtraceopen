@@ -96,7 +96,7 @@ export function scopeForChain(
   chain: Pick<CorrelationChain, "memberIds" | "unresolvedMemberIds">,
   origins: OriginLookup,
   index: OriginIndex,
-  options: { edgeInputComplete: boolean },
+  options: { edgeInputComplete: boolean; archiveRecord?: (id: string) => EvtxRecord | null },
 ): ChainScope {
   const records = new Set<EvtxRecord>();
   const references: EvtxRecord[][] = [];
@@ -110,7 +110,16 @@ export function scopeForChain(
       unresolved++;
       continue;
     }
-    if (result.kind === "notEvent") continue;
+    if (result.kind === "notEvent") {
+      const record = options.archiveRecord?.(id);
+      if (record) {
+        records.add(record);
+        references.push([record]);
+      } else {
+        unresolved++;
+      }
+      continue;
+    }
     if (result.kind === "noUsableIdentity") {
       noUsableIdentity++;
       continue;

@@ -7,7 +7,7 @@ import {
   type ReactElement,
 } from "react";
 import { Button, tokens } from "@fluentui/react-components";
-import { ArrowLeft16Regular } from "@fluentui/react-icons";
+import { ArrowLeft16Regular, QuestionCircle16Regular } from "@fluentui/react-icons";
 import { getLogListMetrics } from "../../lib/log-accessibility";
 import { DsregcmdRawInput, indexRawInput } from "./DsregcmdRawInput";
 import { useUiStore } from "../../stores/ui-store";
@@ -50,6 +50,60 @@ import {
   FlowBox,
 } from "./PolicyEvidencePane";
 
+const readingNotes = [
+  {
+    title: "How to read the verdict",
+    body: "The status chips summarize join state, device authentication, sign-in, management, and certificate health. Empty MDM URLs alone cannot tell you whether the device is enrolled.",
+  },
+  {
+    title: "When the capture may mislead",
+    body: "SYSTEM and remote-session captures can distort user-scoped token state. Evidence bundle captures can also be older than the current device state, so compare timestamps before acting.",
+  },
+  {
+    title: "Suggested next step",
+    body: "Start with the highest-severity issue card, validate the evidence line items against the grouped facts, and then re-run capture after remediation to confirm the signal changes.",
+  },
+];
+
+function ReadingGuide() {
+  const [expanded, setExpanded] = useState(false);
+  return (
+    <div style={{ flexShrink: 0 }}>
+      <Button
+        appearance="subtle"
+        size="small"
+        icon={<QuestionCircle16Regular aria-hidden="true" />}
+        aria-expanded={expanded}
+        onClick={() => setExpanded((open) => !open)}
+      >
+        How to read this page
+      </Button>
+      {expanded && (
+        <dl style={{
+          display: "grid",
+          gridTemplateColumns: "repeat(auto-fit, minmax(min(280px, 100%), 1fr))",
+          gap: 12,
+          margin: "8px 0 0",
+          fontSize: tokens.fontSizeBase200,
+        }}>
+          {readingNotes.map(({ title, body }) => (
+            <div key={title} style={{
+              border: `1px solid ${tokens.colorNeutralStroke2}`,
+              padding: 12,
+              backgroundColor: tokens.colorNeutralCardBackground,
+            }}>
+              <dt style={{ fontWeight: 700, color: tokens.colorNeutralForeground1 }}>{title}</dt>
+              <dd style={{ margin: "8px 0 0", lineHeight: 1.6, color: tokens.colorNeutralForeground2 }}>
+                {body}
+              </dd>
+            </div>
+          ))}
+        </dl>
+      )}
+    </div>
+  );
+}
+
 export function DsregcmdWorkspace() {
   const result = useDsregcmdStore((s) => s.result);
   const resultRevision = useDsregcmdStore((s) => s.resultRevision);
@@ -84,12 +138,33 @@ export function DsregcmdWorkspace() {
   // while the event-log view shows so "Back to analysis" can return there.
   const analysisScrollTopRef = useRef(0);
   const restoreFocusOnBackRef = useRef(false);
+  const backButtonRef = useRef<HTMLButtonElement>(null);
+  const focusBackRevision = useRef<number | null>(null);
+  const linkedView = useDsregcmdStore((s) => s.linkedEventView);
 
   const fontSize = useUiStore((s) => getLogListMetrics(s.logListFontSize).fontSize);
   const findings = useMemo(
     () => sortDiagnostics(result?.diagnostics ?? []),
     [result?.diagnostics],
   );
+  const linkedEvents = useMemo(() => {
+    const events = result?.eventLogAnalysis;
+    const byDiagnostic = new Map<string, Set<number>>();
+    if (!events?.correlationLinks.length) return byDiagnostic;
+    const occurrences = new Map<number, number>();
+    for (const { id } of events.entries) {
+      occurrences.set(id, (occurrences.get(id) ?? 0) + 1);
+    }
+    for (const link of events.correlationLinks) {
+      const { linkedDiagnosticId, eventLogEntryId } = link;
+      if (link.correlationKind !== "ErrorCodeMatch" || link.linkedIntuneEventId !== null ||
+        !linkedDiagnosticId || occurrences.get(eventLogEntryId) !== 1) continue;
+      const ids = byDiagnostic.get(linkedDiagnosticId) ?? new Set<number>();
+      ids.add(eventLogEntryId);
+      byDiagnostic.set(linkedDiagnosticId, ids);
+    }
+    return byDiagnostic;
+  }, [result?.eventLogAnalysis]);
   const {
     errorCount,
     warningCount,
@@ -131,6 +206,12 @@ export function DsregcmdWorkspace() {
 
   const hasResult = result !== null;
   const showEventLogs = activeTab === "event-logs" && !!result?.eventLogAnalysis;
+
+  useLayoutEffect(() => {
+    const requested = focusBackRevision.current === resultRevision;
+    focusBackRevision.current = null;
+    if (showEventLogs && requested) backButtonRef.current?.focus({ preventScroll: true });
+  }, [showEventLogs, resultRevision]);
 
   useLayoutEffect(() => {
     if (!hasResult || showEventLogs || !showRawInput) setRawReveal(null);
@@ -446,6 +527,7 @@ export function DsregcmdWorkspace() {
             }}
           >
             <Button
+              ref={backButtonRef}
               appearance="subtle"
               size="small"
               icon={<ArrowLeft16Regular />}
@@ -457,7 +539,10 @@ export function DsregcmdWorkspace() {
               Back to analysis
             </Button>
           </div>
-          <DsregcmdEventLogSurface eventLogAnalysis={result.eventLogAnalysis} />
+          <DsregcmdEventLogSurface
+            eventLogAnalysis={result.eventLogAnalysis}
+            linkedView={linkedView}
+          />
         </div>
       ) : (
       <div
@@ -519,8 +604,15 @@ export function DsregcmdWorkspace() {
             >
               {findings.map((issue) => (
                 <IssueCard
-                  key={issue.id}
+                  key={`${resultRevision}:${issue.id}`}
                   issue={issue}
+                  linkedEventCount={linkedEvents.get(issue.id)?.size ?? 0}
+                  onOpenEvents={result.eventLogAnalysis ? (fromKeyboard) => {
+                    if (!isCurrentAnalysis()) return;
+                    const ids = linkedEvents.get(issue.id);
+                    focusBackRevision.current = fromKeyboard ? resultRevision : null;
+                    setActiveTab("event-logs", ids ? { title: issue.title, ids } : null);
+                  } : undefined}
                   onViewRaw={raw.hasMatch(issue.evidence)
                     ? () => setRawReveal({
                         revision: resultRevision,
@@ -708,95 +800,6 @@ export function DsregcmdWorkspace() {
         </SectionFrame>
         </div>
 
-        <SectionFrame
-          title="Explainer"
-          caption="Short practical notes for what this workspace is showing and how to use it."
-        >
-          <div
-            style={{
-              display: "grid",
-              gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))",
-              gap: "12px",
-            }}
-          >
-            <div
-              style={{
-                border: `1px solid ${tokens.colorNeutralStroke2}`,
-                padding: "12px",
-                backgroundColor: tokens.colorNeutralCardBackground,
-              }}
-            >
-              <div
-                style={{ fontSize: "12px", fontWeight: 700, color: tokens.colorNeutralForeground1 }}
-              >
-                How to read the verdict
-              </div>
-              <div
-                style={{
-                  marginTop: "8px",
-                  fontSize: "12px",
-                  lineHeight: 1.6,
-                  color: tokens.colorNeutralForeground2,
-                }}
-              >
-                The status chips summarize join state, device authentication,
-                sign-in, management, and certificate health. Empty MDM URLs
-                alone cannot tell you whether the device is enrolled.
-              </div>
-            </div>
-            <div
-              style={{
-                border: `1px solid ${tokens.colorNeutralStroke2}`,
-                padding: "12px",
-                backgroundColor: tokens.colorNeutralCardBackground,
-              }}
-            >
-              <div
-                style={{ fontSize: "12px", fontWeight: 700, color: tokens.colorNeutralForeground1 }}
-              >
-                When the capture may mislead
-              </div>
-              <div
-                style={{
-                  marginTop: "8px",
-                  fontSize: "12px",
-                  lineHeight: 1.6,
-                  color: tokens.colorNeutralForeground2,
-                }}
-              >
-                SYSTEM and remote-session captures can distort user-scoped token
-                state. Evidence bundle captures can also be older than the
-                current device state, so compare timestamps before acting.
-              </div>
-            </div>
-            <div
-              style={{
-                border: `1px solid ${tokens.colorNeutralStroke2}`,
-                padding: "12px",
-                backgroundColor: tokens.colorNeutralCardBackground,
-              }}
-            >
-              <div
-                style={{ fontSize: "12px", fontWeight: 700, color: tokens.colorNeutralForeground1 }}
-              >
-                Suggested next step
-              </div>
-              <div
-                style={{
-                  marginTop: "8px",
-                  fontSize: "12px",
-                  lineHeight: 1.6,
-                  color: tokens.colorNeutralForeground2,
-                }}
-              >
-                Start with the highest-severity issue card, validate the
-                evidence line items against the grouped facts below, and then
-                re-run capture after remediation to confirm the signal changes.
-              </div>
-            </div>
-          </div>
-        </SectionFrame>
-
         <div id={dsregcmdSectionDomId("export")} data-dsregcmd-section="export" role="region" aria-label="Export">
         <SectionFrame
           title="Export"
@@ -856,6 +859,7 @@ export function DsregcmdWorkspace() {
           )}
         </SectionFrame>
         </div>
+        <ReadingGuide />
       </div>
       )}
       <div role="status" aria-live="polite" style={{ flexShrink: 0 }}>

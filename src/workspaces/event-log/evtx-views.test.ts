@@ -709,17 +709,18 @@ describe("sanitizeViewBody", () => {
   });
 
   describe("the layout", () => {
-    it("turns off a panel this build cannot show, as the layout store does, and still reads the view", () => {
+    it("preserves an open dock when reading a saved view", () => {
       const input = plain();
       assert.isNotNull(input.layout);
       input.layout.panels = { channels: true, insights: true, dock: true };
-      expect(sanitizeViewBody(input)?.layout?.panels).toEqual({ channels: true, insights: true, dock: false });
+      expect(sanitizeViewBody(input)?.layout?.panels).toEqual({ channels: true, insights: true, dock: true });
     });
 
-    it("captures a layout from named fields, with the dock off", () => {
-      const source = { activeView: "charts" as const, panels: { channels: false, insights: true, dock: true }, railWidth: 400 };
+    it("captures dock visibility with only the named layout fields", () => {
+      const source = { activeView: "charts" as const, panels: { channels: false, insights: true, dock: true },
+        railWidth: 400, dockWindowMs: 120_000, dockCollapsed: true };
       const layout = captureLayout(source);
-      expect(layout).toEqual({ activeView: "charts", panels: { channels: false, insights: true, dock: false } });
+      expect(layout).toEqual({ activeView: "charts", panels: { channels: false, insights: true, dock: true } });
       expect(Object.keys(layout)).toEqual(["activeView", "panels"]);
     });
   });

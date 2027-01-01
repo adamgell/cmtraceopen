@@ -2,6 +2,7 @@ import {
   lazy,
   startTransition,
   useCallback,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -32,13 +33,15 @@ import { EvtxCoverageBanner } from "./EvtxCoverageBanner";
 import { EvtxTimeline } from "./EvtxTimeline";
 import { UnifiedTimelineView } from "./UnifiedTimelineView";
 import { EvtxInsightsRail } from "./EvtxInsightsRail";
+import { railChainsFor } from "./EvtxRailChains";
+import { DetailLinkDemand } from "./EvtxDetailContext";
 import { EvtxViewBar } from "./EvtxViewBar";
 import { eventLogReportScope } from "./evtx-export";
 import { EvtxViewStrip } from "./EvtxViewStrip";
 import { EvtxGroupedView } from "./EvtxGroupedView";
 import { groupedLinkedRecords } from "./evtx-group-links";
 import { conflictingOriginIds, recordOrdinal, sessionKeyOf, type OrdinalOwner, type TimedLogPositions } from "./evtx-correlation-load";
-import { isWindowsEvent } from "./evtx-insights-data";
+import { findRecordById, isWindowsEvent } from "./evtx-insights-data";
 import { linkCountsByRecord } from "./evtx-origin-links";
 import { buildOriginIndex } from "./evtx-origin-record";
 import { withholdDisputedOrigins } from "./evtx-origin-scope";
@@ -59,6 +62,7 @@ import {
 import { filesWindowAnchor } from "./evtx-comparison";
 import {
   countHiddenForWantOfTimestamp,
+  hasUsableTimestamp,
   selectVisibleRecords,
   type VisibleRecordsInput,
 } from "./evtx-filter";
@@ -96,8 +100,6 @@ const DIAGNOSIS_DEBOUNCE_MS = 75;
 
 const NO_EVENTS: EvtxRecord[] = [];
 
-const NOT_IMPLEMENTED = "Not implemented in this phase";
-
 /**
  * The Timeline view's canvas code loads when the view is first shown (spec section 11: the swimlane
  * canvas is lazy-loaded), inside the Suspense boundary every view renders in.
@@ -117,17 +119,14 @@ export interface EvtxViewEntry {
   render: () => ReactNode;
 }
 
-/** Dock contents. Off in this phase; Phase 11 replaces the entry with the correlation dock. */
-const DOCK_SLOTS: Record<"correlation", () => ReactNode> = {
-  correlation: () => <RegionPlaceholder title="Correlation dock" />,
-};
+const EvtxCorrelationDock = lazy(() => import("./EvtxCorrelationDock"));
 
 const EVTX_RAIL_ID = "evtx-insights-rail";
 const EVTX_DOCK_ID = "evtx-correlation-dock";
 
 const EvtxCorrelationView = lazy(() => import("./EvtxCorrelationView"));
 
-function RegionPlaceholder({ title, loading }: { title: string; loading?: boolean }) {
+function LoadingView() {
   const f = useUiStore((s) => s.logListFontSize);
   const metrics = useMemo(() => getLogListMetrics(f), [f]);
   return (
@@ -139,8 +138,7 @@ function RegionPlaceholder({ title, loading }: { title: string; loading?: boolea
         color: tokens.colorNeutralForeground3,
       }}
     >
-      <strong style={{ color: tokens.colorNeutralForeground2 }}>{title}</strong>
-      {loading ? "..." : `: ${NOT_IMPLEMENTED}.`}
+      <strong style={{ color: tokens.colorNeutralForeground2 }}>Loading view</strong>...
     </div>
   );
 }
@@ -152,9 +150,11 @@ function RegionPlaceholder({ title, loading }: { title: string; loading?: boolea
 export function EvtxViewHost({
   views,
   activeView,
+  minHeight = 0,
 }: {
   views: Record<EvtxViewId, EvtxViewEntry>;
   activeView: EvtxViewId;
+  minHeight?: number;
 }) {
   return (
     <div
@@ -163,7 +163,7 @@ export function EvtxViewHost({
       aria-labelledby={evtxViewTabId(activeView)}
       style={{
         flex: 1,
-        minHeight: 0,
+        minHeight,
         display: "flex",
         flexDirection: "column",
         overflow: "hidden",
@@ -185,7 +185,7 @@ export function EvtxViewHost({
               overflow: "hidden",
             }}
           >
-            <Suspense fallback={<RegionPlaceholder title="Loading view" loading />}>
+            <Suspense fallback={<LoadingView />}>
               {entry.render()}
             </Suspense>
           </div>
@@ -530,7 +530,24 @@ export function EventLogWorkspace() {
     };
   }, [linkAnalysis, sourceMode, remoteMachine, loadGeneration, visibleInput, reportChannels]);
   const showTableLinks = activeView === "table" && columnOrder.includes("links") && Boolean(linkAnalysis?.visibleCount);
-  const needsCorrelation = activeView === "correlation" || showTableLinks;
+  const visibleRailTab = useEvtxLayoutStore((s) => s.panels.insights ? s.railTab : null);
+  const panels = useEvtxLayoutStore((s) => s.panels);
+  const dockCollapsed = useEvtxLayoutStore((s) => s.dockCollapsed);
+  const dockSelectionId = useEvtxStore((s) => panels.dock && !dockCollapsed ? s.selectedRecordId : null);
+  const dockRecord = useMemo(
+    () => findRecordById(linkAnalysis?.snapshot.records ?? NO_EVENTS, dockSelectionId),
+    [linkAnalysis, dockSelectionId],
+  );
+  const detailLinkDemand = useMemo(() => linkAnalysis && ({
+    key: sessionKeyOf(linkAnalysis.status),
+    submitted: linkAnalysis.snapshot.records, preview: linkAnalysis.page.items,
+    edgePreview: linkAnalysis.page.edgesPreview.length === linkAnalysis.status.totalEdges
+      ? linkAnalysis.page.edgesPreview : undefined,
+  }), [linkAnalysis]);
+  const needItems = activeView === "correlation" || showTableLinks || visibleRailTab === "chains" ||
+    (dockRecord !== null && hasUsableTimestamp(dockRecord));
+  const needsCorrelation = needItems || (visibleRailTab === "insights" && linkAnalysis !== null &&
+    linkAnalysis.status.totalEdges > 0);
   const linkScope = useMemo(() => {
     if (!needsCorrelation || !linkAnalysis) return null;
     const { snapshot, visibleCount } = linkAnalysis;
@@ -552,7 +569,7 @@ export function EventLogWorkspace() {
     },
   }, [correlationError]);
   const linkData = useEvtxCorrelation({
-    enabled: needsCorrelation, needItems: true, scope: linkScope, pending: correlationPending,
+    enabled: needsCorrelation, needItems, allowEdgePaging: needItems, scope: linkScope, pending: correlationPending,
     buildFailure: correlationPending ? null : buildFailure,
     status: linkAnalysis?.status ?? null, initialPage: linkAnalysis?.page ?? null,
     inputRecords: linkAnalysis?.snapshot.records,
@@ -637,13 +654,20 @@ export function EventLogWorkspace() {
     return next;
   }, [linksAreCurrent, currentPageDisputes, linkData.origins, linkData.inputRecords]);
   const correlationData = useMemo(() => {
-    if (!linksAreCurrent || (!currentPageDisputes && !disputedOrdinals.size)) return linkData;
+    if (!linksAreCurrent || (!currentPageDisputes && !disputedOrdinals.size && !observedProcessIds?.size)) return linkData;
     const ids = currentPageDisputes?.originIds;
     const duplicateOriginIds = ids?.size
       ? addPageClaims(linkData.duplicateOriginIds ?? new Set<string>(), ids)
       : linkData.duplicateOriginIds;
-    return { ...linkData, unplacedList, origins, currentDisputedOrdinals: disputedOrdinals, duplicateOriginIds };
-  }, [linksAreCurrent, currentPageDisputes, disputedOrdinals, linkData, unplacedList, origins]);
+    return { ...linkData, unplacedList, origins, currentDisputedOrdinals: disputedOrdinals,
+      currentObservedProcessIds: observedProcessIds, duplicateOriginIds };
+  }, [linksAreCurrent, currentPageDisputes, disputedOrdinals, observedProcessIds, linkData, unplacedList, origins]);
+  const railChains = needsCorrelation
+    ? railChainsFor(correlationData, linksAreCurrent && !correlationPending, {
+        missing: readState !== "events" || loadError !== null || diagnosisCoverageGaps.length > 0,
+        filtered: analysisRecords.length < records.length || sourceScoped || timeRange !== null,
+      }, unplacedLine)
+    : null;
   const tableLinks = useMemo(() => {
     if (!showTableLinks || !linksAreCurrent || linkData.stage !== "ready" || !linkData.hasItems) return undefined;
     return linkCountsByRecord(linkData.linkPartners, origins, buildOriginIndex(records, linkData.inputRecords), {
@@ -669,7 +693,6 @@ export function EventLogWorkspace() {
     return () => { cancelled = true; };
   }, [groupedAnalysis, links?.status]);
   const linkedRecords = links?.status === groupedAnalysis?.status ? links?.members : undefined;
-  const panels = useEvtxLayoutStore((s) => s.panels);
   const railWidth = useEvtxLayoutStore((s) => s.railWidth);
   const dockHeight = useEvtxLayoutStore((s) => s.dockHeight);
   const setRailWidth = useEvtxLayoutStore((s) => s.setRailWidth);
@@ -679,16 +702,6 @@ export function EventLogWorkspace() {
   const railRange = effectiveResizeRange(railWidth, MIN_RAIL_WIDTH, MAX_RAIL_WIDTH, railMeasure);
 
   const setDockHeight = useEvtxLayoutStore((s) => s.setDockHeight);
-  const [viewportHeight, setViewportHeight] = useState(() => window.innerHeight);
-  useEffect(() => {
-    const onResize = () => setViewportHeight(window.innerHeight);
-    window.addEventListener("resize", onResize);
-    return () => window.removeEventListener("resize", onResize);
-  }, []);
-  // The ceiling is half the viewport and the viewport changes, so it is applied in pixels here
-  // rather than stored.
-  const dockMax = maxDockHeightFor(viewportHeight);
-  const effectiveDockHeight = Math.min(Math.max(dockHeight, MIN_DOCK_HEIGHT), dockMax);
 
   useEffect(() => {
     const pump = analysisPumpRef.current;
@@ -917,6 +930,41 @@ export function EventLogWorkspace() {
   const visualTokens = useEvtxVisualTokens();
   const logListFontSize = useUiStore((s) => s.logListFontSize);
   const chartMetrics = useMemo(() => getLogListMetrics(logListFontSize), [logListFontSize]);
+
+  // Keep the same floor across tabs. The Table grid gets two thirds of the view and
+  // needs its header and five rows, with the remaining third for the timeline.
+  const viewMinHeight = panels.dock
+    ? Math.ceil((chartMetrics.headerLineHeight + 2 + 5 * chartMetrics.rowHeight) * 1.5)
+    : 0;
+  const [mainColumn, setMainColumn] = useState<HTMLDivElement | null>(null);
+  const [dockMax, setDockMax] = useState(() => maxDockHeightFor(window.innerHeight));
+  const measureDock = useCallback(() => {
+    if (!mainColumn) return;
+    const viewportMax = maxDockHeightFor(window.innerHeight);
+    const height = viewMinHeight > 0 ? mainColumn.clientHeight : 0;
+    setDockMax(height > 0
+      ? Math.max(MIN_DOCK_HEIGHT, Math.min(viewportMax, height - viewMinHeight))
+      : viewportMax);
+  }, [mainColumn, viewMinHeight]);
+  useLayoutEffect(() => {
+    // A notice can change the available height without resizing the viewport.
+    if (typeof ResizeObserver === "undefined") measureDock();
+  });
+  useLayoutEffect(() => {
+    if (!mainColumn) return;
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measureDock);
+    if (observer) {
+      measureDock();
+      observer.observe(mainColumn);
+    }
+    window.addEventListener("resize", measureDock);
+    return () => {
+      window.removeEventListener("resize", measureDock);
+      observer?.disconnect();
+    };
+  }, [mainColumn, measureDock]);
+  const effectiveDockHeight = Math.min(Math.max(dockHeight, MIN_DOCK_HEIGHT), dockMax);
+
   const chartChannelOrder = useMemo(() => {
     if (activeView !== "charts") return [];
     const names = channels.map((channel) => channel.name);
@@ -958,7 +1006,7 @@ export function EventLogWorkspace() {
             : "Event counts are unknown. No Windows event data is available."}
     </div>
   ) : !showCharts ? (
-    <RegionPlaceholder title="Loading view" loading />
+    <LoadingView />
   ) : (
     <EvtxChartsView
       key={loadGeneration}
@@ -1001,13 +1049,11 @@ export function EventLogWorkspace() {
     correlation: {
       keepAlive: false,
       render: () => (
-        <EvtxCorrelationProvider value={correlationData}>
-          <EvtxCorrelationView messageSource={linkAnalysis && linksAreCurrent && linkData.builtFor ? {
-            key: linkData.builtFor,
-            records: linkAnalysis.snapshot.records,
-            entries: linkAnalysis.snapshot.entries,
-          } : undefined} />
-        </EvtxCorrelationProvider>
+        <EvtxCorrelationView messageSource={linkAnalysis && linksAreCurrent && linkData.builtFor ? {
+          key: linkData.builtFor,
+          records: linkAnalysis.snapshot.records,
+          entries: linkAnalysis.snapshot.entries,
+        } : undefined} />
       ),
     },
   };
@@ -1144,53 +1190,67 @@ export function EventLogWorkspace() {
         )}
 
         <div
+          ref={setMainColumn}
           data-evtx-region="main"
           style={{
             flex: 1,
             minWidth: 0,
             display: "flex",
             flexDirection: "column",
-            overflow: "hidden",
+            overflowX: "hidden",
+            overflowY: panels.dock ? "auto" : "hidden",
             backgroundColor: tokens.colorNeutralBackground1,
           }}
         >
-          <EvtxViewHost views={views} activeView={activeView} />
+          <EvtxViewHost views={views} activeView={activeView} minHeight={viewMinHeight} />
 
-          {/* Hidden, not unmounted, so the dock's future state survives a toggle. */}
           <div
             id={EVTX_DOCK_ID}
             data-evtx-region="dock"
             style={{
               display: panels.dock ? "block" : "none",
               position: "relative",
-              height: `${effectiveDockHeight}px`,
+              height: dockCollapsed ? "auto" : `${effectiveDockHeight}px`,
               flexShrink: 0,
               boxSizing: "border-box",
               borderTop: `1px solid ${tokens.colorNeutralStroke1}`,
               backgroundColor: tokens.colorNeutralBackground2,
             }}
           >
-            <EvtxResizeHandle
-              orientation="horizontal"
-              edge="start"
-              label="Resize correlation dock"
-              controls={EVTX_DOCK_ID}
-              value={effectiveDockHeight}
-              min={MIN_DOCK_HEIGHT}
-              max={dockMax}
-              direction={-1}
-              onChange={(next) => {
-                // The viewport can cap the dock below its stored height; a proposal that leaves
-                // the rendered height unchanged must not overwrite the stored preference.
-                const proposed = proposeResize(next, {
-                  value: effectiveDockHeight,
-                  min: MIN_DOCK_HEIGHT,
-                  max: dockMax,
-                });
-                if (proposed !== null) setDockHeight(proposed, window.innerHeight);
-              }}
-            />
-            <div style={{ height: "100%", overflow: "auto" }}>{DOCK_SLOTS.correlation()}</div>
+            {!dockCollapsed && (
+              <EvtxResizeHandle
+                orientation="horizontal"
+                edge="start"
+                label="Resize correlation dock"
+                controls={EVTX_DOCK_ID}
+                value={effectiveDockHeight}
+                min={MIN_DOCK_HEIGHT}
+                max={dockMax}
+                direction={-1}
+                onChange={(next) => {
+                  // A viewport cap must not overwrite the stored preference on an unchanged resize.
+                  const proposed = proposeResize(next, {
+                    value: effectiveDockHeight,
+                    min: MIN_DOCK_HEIGHT,
+                    max: dockMax,
+                  });
+                  if (proposed !== null) setDockHeight(proposed, window.innerHeight);
+                }}
+              />
+            )}
+            <div style={{ height: dockCollapsed ? "auto" : "100%", overflow: "auto" }}>
+              {panels.dock && (
+                <Suspense fallback={null}>
+                  <EvtxCorrelationDock
+                    status={linkAnalysis?.status ?? null}
+                    submitted={linkAnalysis?.snapshot.records ?? NO_EVENTS}
+                    submittedEntries={linkAnalysis?.snapshot.entries}
+                    disputedOrdinals={disputedOrdinals}
+                    observedProcessIds={observedProcessIds}
+                  />
+                </Suspense>
+              )}
+            </div>
           </div>
         </div>
 
@@ -1233,6 +1293,7 @@ export function EventLogWorkspace() {
           {/* The rail scrolls its own tab bodies under a fixed tablist, so this wrapper does not. */}
           <div style={{ height: "100%", display: "flex", flexDirection: "column", overflow: "hidden" }}>
             <EvtxInsightsRail
+              chains={railChains}
               contextStatus={linkAnalysis?.status ?? null}
               unplacedLine={unplacedLine}
               unplacedListUpdating={linkData.updating}
@@ -1256,7 +1317,11 @@ export function EventLogWorkspace() {
   return (
     <>
       {announcer}
-      <CoverageClaimsProvider>{workspace}</CoverageClaimsProvider>
+      <CoverageClaimsProvider>
+        <EvtxCorrelationProvider value={correlationData}>
+          <DetailLinkDemand.Provider value={detailLinkDemand}>{workspace}</DetailLinkDemand.Provider>
+        </EvtxCorrelationProvider>
+      </CoverageClaimsProvider>
     </>
   );
 }

@@ -45,6 +45,7 @@ import {
 import {
   CorrelationLoadCancelled,
   messageOf,
+  recordOrdinal,
   replyProblem,
   sessionKeyOf,
   sessionProblem,
@@ -106,8 +107,8 @@ export interface LoadedCorrelationWindow {
   hasUnreadGap?: true;
   /** A complete point or a retained probe verifies every entry at the center timestamp. */
   centerComplete?: true;
-  /** Off-center event claims from this widening read can veto selection even after their rows are discarded. */
-  offCenterEventOrdinals?: ReadonlySet<number>;
+  /** Off-center record claims can veto selection even after their rows are discarded. */
+  offCenterRecordOrdinals?: ReadonlySet<number>;
   /** Every item in the reported interval was read, even if widening stopped at that interval. */
   complete: boolean;
   stoppedBy: WindowStopReason | null;
@@ -119,14 +120,19 @@ export interface LoadedCorrelationWindow {
 }
 
 export interface CorrelationWindowWidening {
-  /** Session-wide placed count, when known before the first probe. */
-  expectedTotalItems?: number;
   narrowHalfWidthsMs: readonly number[];
   hasEnough: (window: LoadedCorrelationWindow) => boolean;
 }
 
+export type CorrelationWindowStatus = Pick<EventLogAnalysisSessionStatus, "sessionId" | "revision"> &
+  Partial<Pick<EventLogAnalysisSessionStatus, "eventItems" | "logItems">>;
+
+export type PublishedWindowStatus = CorrelationWindowStatus & Pick<EventLogAnalysisSessionStatus, "totalItems">;
+
 interface LoadCorrelationWindowInput {
-  status: Pick<EventLogAnalysisSessionStatus, "sessionId" | "revision">;
+  /** Session-wide placed count, when known before the first read. */
+  expectedTotalItems?: number;
+  status: CorrelationWindowStatus;
   centerMs: number;
   halfWidthMs: number;
   isCancelled: () => boolean;
@@ -150,15 +156,19 @@ export async function loadCorrelationWindow(
   const { widening } = input;
   const maxCalls = Math.min(input.maxCalls ?? CORRELATION_WINDOW_MAX_CALLS, CORRELATION_WINDOW_MAX_CALLS);
   const byteBudget = Math.min(input.byteBudget ?? EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT, EVENT_LOG_TIMELINE_CACHE_BYTE_LIMIT);
-  if (widening === undefined) return readCorrelationWindow({ ...input, maxCalls, byteBudget });
+  const { eventItems, logItems } = input.status;
+  const probes: ProbeState = {
+    seenEvents: 0, seenLogs: 0, totalItems: input.expectedTotalItems,
+    counts: eventItems !== undefined && logItems !== undefined ? { eventItems, logItems } : undefined,
+  };
+  if (widening === undefined) return readCorrelationWindow({ ...input, maxCalls, byteBudget }, probes);
 
   let calls = 0;
   let retainedBytes = 0;
-  const probes: ProbeState = { seenEvents: 0, seenLogs: 0, totalItems: widening.expectedTotalItems };
   const withProgress = (read: LoadedCorrelationWindow): LoadedCorrelationWindow => ({
     ...read, calls, retainedBytes,
-    ...(read.items.length > 0 && probes.offCenterEventOrdinals
-      ? { offCenterEventOrdinals: probes.offCenterEventOrdinals } : {}),
+    ...(read.items.length > 0 && probes.offCenterRecordOrdinals
+      ? { offCenterRecordOrdinals: probes.offCenterRecordOrdinals } : {}),
   });
   let lastComplete: LoadedCorrelationWindow | undefined;
   for (const halfWidthMs of [...widening.narrowHalfWidthsMs, input.halfWidthMs]) {
@@ -198,7 +208,7 @@ export async function loadCorrelationWindow(
 interface ProbeState {
   seenEvents: number;
   seenLogs: number;
-  offCenterEventOrdinals?: Set<number>;
+  offCenterRecordOrdinals?: Set<number>;
   counts?: Pick<EventLogAnalysisTimelinePage, "eventItems" | "logItems">;
   totalItems?: number;
   centerOffset?: number;
@@ -279,7 +289,8 @@ async function readCorrelationWindow(
   if (probes !== undefined) {
     probes.totalItems ??= first.totalItems;
     probes.centerOffset ??= centerOffset;
-    if (first.totalItems !== probes.totalItems || centerOffset !== probes.centerOffset) {
+    if (first.totalItems !== probes.totalItems || centerOffset !== probes.centerOffset ||
+      (probes.counts && probes.counts.eventItems + probes.counts.logItems !== first.totalItems)) {
       return dropped("The event-log analysis session changed while paging.", calls);
     }
   }
@@ -326,6 +337,7 @@ async function readCorrelationWindow(
         const inside = item.timestampMs >= prior.startMs && item.timestampMs <= prior.endMs;
         if (expected === undefined ? inside : (
           item.timestampMs !== expected.timestampMs ||
+          item.logInput?.kind !== expected.logInput?.kind || item.logInput?.ordinal !== expected.logInput?.ordinal ||
           // decodeTimelineOrigin emits fields in a fixed order, including details outside the stable ID.
           JSON.stringify(item.origin) !== JSON.stringify(expected.origin) ||
           item.severity !== expected.severity || item.message !== expected.message ||
@@ -335,12 +347,12 @@ async function readCorrelationWindow(
         }
       }
       if (expected === undefined) {
-        if (item.origin.kind === "event") {
-          observed.seenEvents += 1;
-          if (probes && item.timestampMs !== centerMs && item.origin.inputOrdinal !== undefined) {
-            (probes.offCenterEventOrdinals ??= new Set()).add(item.origin.inputOrdinal);
-          }
-        } else observed.seenLogs += 1;
+        if (item.origin.kind === "event") observed.seenEvents += 1;
+        else observed.seenLogs += 1;
+        if (input.widening && probes && item.timestampMs !== centerMs) {
+          const ordinal = recordOrdinal(item);
+          if (ordinal !== undefined) (probes.offCenterRecordOrdinals ??= new Set()).add(ordinal);
+        }
       }
       previous = item.timestampMs;
     }

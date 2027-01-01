@@ -1,4 +1,5 @@
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { tokens } from "@fluentui/react-components";
+import { act, cleanup, fireEvent, isInaccessible, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const invoke = vi.hoisted(() => vi.fn());
@@ -16,10 +17,17 @@ import {
 import { DEFAULT_QUICK_FILTER, selectVisibleRecords, type EvtxQuickFilter } from "./evtx-filter";
 import { evtxRailPanelId, evtxViewTabId, sanitizeLayout, useEvtxLayoutStore } from "./evtx-layout-store";
 import { useEvtxCorrelationStore } from "./evtx-correlation-store";
+import { railChainsFor } from "./EvtxRailChains";
+import { T0, eventItem, fixtureEdges, idsOf, makeData, numberOf, recordFor, rid, synthetic, type DataOptions } from "./evtx-correlation-test-fixtures";
+import { timelineOriginId, type TimelineItem } from "./unified-timeline";
 import { evtxMarkerFileKey } from "./evtx-marker-adapter";
 import { selectRecordAndShowDetails } from "./evtx-select-record";
 import { useEvtxStore } from "./evtx-store";
 import { useMarkerStore } from "../../stores/marker-store";
+import { useUiStore } from "../../stores/ui-store";
+import { contrastRatio } from "../../lib/color-contrast";
+import { getAllThemes } from "../../lib/themes";
+import { buildEvtxVisualTokens, resolveToken } from "./evtx-visual-tokens";
 import type { DiagnosisSummary, DiagnosisTextLogEvidence, EvtxRecord } from "./types";
 
 const RECORD: EvtxRecord = {
@@ -87,16 +95,26 @@ describe("EvtxInsightsRail", () => {
 
   afterEach(cleanup);
 
-  it("renders the Insights and Details tabs only, Insights first and selected", () => {
+  it("lists Insights, Chains and Details in order and opens Chains on request", () => {
     render(<EvtxInsightsRail summary={SUMMARY} records={[RECORD]} />);
 
     const list = screen.getByRole("tablist", { name: "Rail tabs" });
-    const tabs = within(list).getAllByRole("tab");
-    expect(tabs).toHaveLength(2);
+    const chains = tab("Chains");
+    expect(within(list).getAllByRole("tab")).toEqual([tab("Insights 1"), chains, tab("Details")]);
     expect(tab("Insights 1")).toHaveAttribute("aria-selected", "true");
+    expect(chains).toHaveAttribute("aria-selected", "false");
     expect(tab("Details")).toHaveAttribute("aria-selected", "false");
-    // The Chains tab is built in Phase 10c.
-    expect(screen.queryByRole("tab", { name: /Chains/ })).toBeNull();
+
+    fireEvent.click(chains);
+
+    expect(useEvtxLayoutStore.getState().railTab).toBe("chains");
+    expect(chains).toHaveAttribute("aria-selected", "true");
+    const panel = screen.getByRole("tabpanel", { name: "Chains" });
+    expect(panel).toBeVisible();
+    expect(panel).toHaveAttribute("id", evtxRailPanelId("chains"));
+    expect(panel).toHaveAttribute("aria-labelledby", chains.id);
+    expect(chains).toHaveAttribute("aria-controls", panel.id);
+    expect(screen.getByLabelText("Operational diagnosis", { selector: "section" })).not.toBeVisible();
   });
 
   it("counts actionable findings from the authoritative total on the Insights tab", () => {
@@ -126,6 +144,43 @@ describe("EvtxInsightsRail", () => {
       expect(card.getByText(line)).toBeVisible();
       fireEvent.click(card.getByRole("button", review));
       expect(useEvtxLayoutStore.getState()).toMatchObject({ activeView: "correlation", railTab: "insights" });
+      expect(useEvtxCorrelationStore.getState()).toMatchObject({ unplacedOpen: true, selectedChainId: "saved-chain" });
+    });
+
+    it.each(["current", "filtered", "stale", "empty"] as const)("reviews unplaced lines from the Chains card (%s)", (mode) => {
+      const summary = mode === "empty" ? null : line;
+      const data = makeData({
+        items: [], edges: [], updating: mode === "stale",
+        unplacedList: { items: [], total: summary ? 1 : 0 },
+        unplaced: { unplacedListComplete: !summary },
+      });
+      data.inputRecords = records;
+      const chains = railChainsFor(data, !data.updating, { missing: false, filtered: mode === "filtered" }, summary);
+      useEvtxLayoutStore.setState({ railTab: "chains" });
+      render(<EvtxInsightsRail summary={null} records={records} chains={chains} unplacedLine={summary} />);
+      const panel = within(screen.getByRole("tabpanel", { name: /^Chains/ }));
+      if (mode === "stale" || mode === "empty") {
+        expect(panel.queryByRole("article", { name: "Not placed" })).toBeNull();
+        expect(panel.queryByText(line)).toBeNull();
+        expect(panel.queryByRole("button", review)).toBeNull();
+        expect(panel.getByRole("status")).toHaveTextContent(mode === "stale" ? /Updating correlation/ : /No linked events/);
+        return;
+      }
+      expect(tab("Chains")).toHaveAttribute("aria-selected", "true");
+      expect(panel.getByRole("status")).toHaveTextContent("No chains were found among the edges that were loaded.");
+      if (mode === "filtered") expect(panel.getByText("Correlation is limited to the current filters.")).toBeVisible();
+      const card = panel.getByRole("article", { name: "Not placed" });
+      expect(card).toBeVisible();
+      expect(panel.getAllByText(line)).toHaveLength(1);
+      expect(within(card).getByText(line)).toBeVisible();
+      const button = within(card).getByRole("button", review);
+      expect(button).toBeInstanceOf(HTMLButtonElement);
+      expect(button.tabIndex).toBe(0);
+      button.focus();
+      expect(button).toHaveFocus();
+      // jsdom does not synthesize a native button's Enter click.
+      if (fireEvent.keyDown(button, { key: "Enter" })) fireEvent.click(button, { detail: 0 });
+      expect(useEvtxLayoutStore.getState()).toMatchObject({ activeView: "correlation", railTab: "chains" });
       expect(useEvtxCorrelationStore.getState()).toMatchObject({ unplacedOpen: true, selectedChainId: "saved-chain" });
     });
 
@@ -228,12 +283,453 @@ describe("EvtxInsightsRail", () => {
     expect(tab("Insights 1")).toHaveFocus();
   });
 
-  it("shows Insights when the persisted tab is Chains, which does not exist yet", () => {
-    useEvtxLayoutStore.setState({ railTab: "chains" });
-    render(<EvtxInsightsRail summary={SUMMARY} records={[RECORD]} />);
+  describe("Chains steps", () => {
+    function show(options: DataOptions, current = true) {
+      const records = options.items.flatMap(({ origin, timestampMs, message }) => origin.kind === "event"
+        ? [{ ...recordFor(origin.recordId), timestampEpoch: timestampMs, message }] : []);
+      useEvtxStore.setState({ records, timeZoneMode: "utc" });
+      useEvtxLayoutStore.setState({ railTab: "chains" });
+      const data = { ...makeData(options), inputRecords: records };
+      const chains = railChainsFor(data, current, { missing: false, filtered: false }, null);
+      render(<EvtxInsightsRail summary={null} records={records} chains={chains} />);
+      return within(screen.getByRole("tabpanel", { name: /^Chains/ }));
+    }
 
-    expect(tab("Insights 1")).toHaveAttribute("aria-selected", "true");
-    expect(screen.getByLabelText("Operational diagnosis")).toBeInTheDocument();
+    function positionedPair(): DataOptions {
+      // Submission order differs from the recorded time order of the two steps.
+      const items = [2, 1].map((n, inputOrdinal) => {
+        const item = eventItem(n, T0 + n * 1_000);
+        if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
+        return { ...item, origin: { ...item.origin, inputOrdinal } };
+      });
+      return { items, edges: fixtureEdges("exactPair") };
+    }
+
+    it.each(["fresh", "stale", "edge error", "scan error"] as const)(
+      "keeps verified Insights counts separate from a limited item scan (%s)", (mode) => {
+        const pair = positionedPair();
+        const records = [recordFor(2), recordFor(1)];
+        useEvtxStore.setState({ records });
+        const data = makeData({
+          ...pair, items: pair.items.slice(0, 1),
+          scan: { state: "incomplete", stoppedBy: mode === "scan error" ? "error" : "budget",
+            error: mode === "scan error" ? "Lookup failed" : null,
+            progress: { checkedIds: 1, totalIds: 2, retainedItems: 1 } },
+          unplaced: { scanComplete: false },
+          updating: mode === "stale",
+          edgeState: { error: mode === "edge error" ? "Edge read failed" : null },
+        });
+        data.inputRecords = records;
+        const chains = railChainsFor(data, !data.updating, { missing: false, filtered: false }, null);
+        expect(chains.canCount).toBe(false);
+        render(<EvtxInsightsRail summary={SUMMARY} records={records} chains={chains} />);
+        expect(tab("Insights 1")).toHaveAttribute("aria-selected", "true");
+        expect(tab("Chains")).toBeVisible();
+        const diagnosis = screen.getByRole("region", { name: "Operational diagnosis" });
+        expect(within(diagnosis).queryByRole("button", { name: "Open correlation view" })).toBeNull();
+        if (mode === "fresh") expect(diagnosis).toHaveTextContent("1 exact · 0 candidate · 0 ambiguous");
+        else expect(within(diagnosis).queryByRole("region", { name: "Correlations" })).toBeNull();
+      },
+    );
+
+    it("shows only the two link strengths in one accessible Chains legend for a pair", () => {
+      const panel = show(positionedPair());
+      const legend = panel.getByRole("group", { name: /legend/i });
+      const exact = within(legend).getByText("Exact match");
+      const candidate = within(legend).getByText("Candidate identity");
+      for (const label of [exact, candidate]) {
+        expect(label).toBeVisible();
+        expect(isInaccessible(label)).toBe(false);
+      }
+      expect(legend).toHaveTextContent(/^Exact match\s*Candidate identity$/);
+      expect(panel.queryByText(/not linked/i)).toBeNull();
+      expect(legend.querySelectorAll("svg")).toHaveLength(2);
+      const solid = exact.querySelector('svg[aria-hidden="true"] line');
+      expect(solid).toHaveAttribute("stroke-width", "2.5");
+      expect(solid).not.toHaveAttribute("stroke-dasharray");
+      const dashed = candidate.querySelector('svg[aria-hidden="true"] line');
+      expect(dashed).toHaveAttribute("stroke-width", "1.5");
+      expect(dashed).toHaveAttribute("stroke-dasharray", "5 4");
+
+      fireEvent.click(tab("Details"));
+      const details = screen.getByRole("tabpanel", { name: "Details" });
+      expect(details).toHaveTextContent("Select a record to view details.");
+      expect(within(details).queryByRole("group", { name: /legend/i })).toBeNull();
+      expect(details).not.toHaveTextContent(/Exact match|Candidate identity|Not linked/);
+    });
+
+    it("omits the strength legend when the ready model has no chains", () => {
+      const panel = show({ items: [eventItem(1, T0)], edges: [] });
+      expect(panel.getByRole("status")).toHaveTextContent(/No linked events|No chains were found/);
+      expect(panel.queryByRole("group", { name: /legend/i })).toBeNull();
+      expect(panel.queryByText(/Exact match|Candidate identity|Not linked/)).toBeNull();
+    });
+
+    it.each(getAllThemes())("keeps both EVT outlines at 3:1 on the selected Exact card in $id", (theme) => {
+      const { themeId } = useUiStore.getState();
+      useUiStore.setState({ themeId: theme.id });
+      try {
+        useEvtxStore.setState({ selectedRecordId: 1 });
+        const card = show(positionedPair()).getByRole("article");
+        expect(within(card).getByText("Exact")).toBeVisible();
+        expect(card).toHaveAttribute("aria-current", "true");
+        expect(card).toHaveAccessibleName(/, contains the selected entry$/);
+        const visuals = buildEvtxVisualTokens(theme);
+        expect(card.style.backgroundColor).toBe(visuals.selection.background);
+        const badge = within(card).getByText("Exact");
+        // Match the selected Correlation row. The normal Exact fill is identical to the card.
+        expect(badge.style.backgroundColor).toBe(tokens.colorNeutralBackground1);
+        expect(contrastRatio(
+          resolveToken(badge.style.color, theme),
+          resolveToken(badge.style.backgroundColor, theme),
+        )).toBeGreaterThanOrEqual(4.5);
+        const dots = within(card).getAllByRole("img", { name: "Information" });
+        expect(dots).toHaveLength(2);
+        for (const dot of dots) expect(dot.style.outline).toBe(`1px solid ${visuals.markOutline("selected")}`);
+        const chips = within(card).getAllByRole("img", { name: "Windows event" });
+        expect(chips).toHaveLength(2);
+        for (const chip of chips) {
+          expect(chip).toHaveTextContent("EVT");
+          expect(chip.style.outlineStyle).toBe("solid");
+          expect(chip.style.outlineWidth).toBe("1px");
+          expect(chip.style.outlineOffset).toBe("-1px");
+          expect(chip).toHaveAttribute("title", "Windows event");
+          expect(chip.style.outlineColor).toBe(visuals.markOutline("selected"));
+          expect(contrastRatio(
+            resolveToken(chip.style.outlineColor, theme),
+            resolveToken(card.style.backgroundColor, theme),
+          )).toBeGreaterThanOrEqual(3);
+        }
+      } finally {
+        act(() => useUiStore.setState({ themeId }));
+      }
+    });
+
+    it.each(["verified", "other twin", "disputed", "outside dispute", "duplicate origin", "standalone",
+      "missing position", "wrong time", "wrong file", "replacement"])(
+      "marks only the verified timed archive chain in a reordered grid (%s)", (mode) => {
+        const file = "agent.log";
+        const target = { ...recordFor(7), id: 42, originKind: "log" as const, eventId: 0, provider: "",
+          computer: "", sourceLabel: file, channel: file, message: "line 7" };
+        const twin = { ...target, id: 43 };
+        const event = recordFor(1);
+        const inputRecords = [event, target, twin, recordFor(2), recordFor(3)];
+        const records = [...inputRecords].reverse().map(row => mode === "replacement" && row === target ? { ...row } : row);
+        useEvtxStore.setState({ sourceMode: "files", records, selectedRecordId: mode === "other twin" ? twin.id : target.id });
+        useEvtxLayoutStore.setState({ railTab: "chains" });
+        const log: TimelineItem = {
+          origin: { kind: "log", file, source: mode === "wrong file" ? "other.log" : file, line: 7,
+            recordId: 7, component: null, machine: null, bundle: null },
+          timestampMs: target.timestampEpoch + (mode === "wrong time" ? 1 : 0), severity: "info", message: target.message,
+          ...(mode === "missing position" ? {} : { logInput: { kind: mode === "standalone" ? "entry" as const : "record" as const, ordinal: 1 } }),
+        };
+        const id = timelineOriginId(log.origin);
+        const data = makeData({
+          items: [...[1, 2, 3].map(n => eventItem(n, recordFor(n).timestampEpoch)), log],
+          edges: [synthetic("other", rid(2), rid(3)), synthetic("archive", rid(1), id, "candidate")],
+          scope: { visibleCount: 3, loadedCount: 3, visibleTextCount: 2, textLogCount: mode === "standalone" ? 2 : 0 },
+        });
+        const chains = railChainsFor({ ...data, inputRecords,
+          currentDisputedOrdinals: new Set(mode === "disputed" ? [1] : []),
+          duplicateOriginIds: new Set(mode === "duplicate origin" ? [id] : []),
+        }, true, { missing: false, filtered: false }, null);
+        render(<EvtxInsightsRail summary={SUMMARY} records={inputRecords} chains={chains}
+          disputedOrdinals={new Set([mode === "outside dispute" ? 1 : 2])} />);
+        const panel = within(screen.getByRole("tabpanel", { name: /^Chains/ }));
+        const card = panel.getByRole("article", { name: /^101 · message 1/ });
+        expect(panel.getByRole("article", { name: /^102 · message 2/ })).not.toHaveAttribute("aria-current");
+        if (mode === "verified") {
+          expect(card).toHaveAttribute("aria-current", "true");
+          expect(card).toHaveAccessibleName(/contains the selected entry$/);
+        } else {
+          expect(card).not.toHaveAttribute("aria-current");
+          expect(card).not.toHaveAccessibleName(/contains the selected entry/);
+        }
+        fireEvent.click(within(card).getByRole("button", { name: "Show in table" }));
+        const scope = useEvtxStore.getState().recordScope;
+        const verified = mode === "verified" || mode === "other twin";
+        expect(scope?.kind).toBe("chain");
+        expect(scope?.records.has(event)).toBe(true);
+        expect(scope?.records.has(twin)).toBe(false);
+        expect(scope?.records.has(target)).toBe(verified);
+        expect(scope?.records.size).toBe(verified ? 2 : 1);
+        expect(scope?.counts.ambiguous).toBe(0);
+        if (mode === "replacement") {
+          expect((scope?.counts.unresolved ?? 0) + (scope?.counts.notLoaded ?? 0)).toBe(1);
+        } else {
+          expect(scope?.counts.notLoaded).toBe(0);
+          expect(scope?.counts.unresolved ?? 0).toBe(verified ? 0 : 1);
+        }
+      },
+    );
+
+    it.each(["record", "entry"] as const)("scopes a text-only chain by submitted position (%s)", (kind) => {
+      const file = "agent.log";
+      const original = (n: number) => ({ ...recordFor(n), originKind: "log" as const, eventId: 0,
+        provider: "", computer: "", channel: file, sourceLabel: file });
+      const originals = [original(7), original(8)] as const;
+      const twin = { ...originals[0], id: 42 };
+      const inputRecords = [...originals, twin];
+      const items = originals.map(({ eventRecordId, timestampEpoch, message }, ordinal): TimelineItem => ({
+        origin: { kind: "log", file, source: file, line: eventRecordId, recordId: eventRecordId,
+          component: null, machine: null, bundle: null },
+        logInput: { kind, ordinal }, timestampMs: timestampEpoch, severity: "info", message,
+      }));
+      const [first, second] = items;
+      if (!first || !second) throw new Error("Expected both log items");
+      const edges = [synthetic("logs", timelineOriginId(first.origin), timelineOriginId(second.origin))];
+      const scope = { visibleCount: 0, loadedCount: 0, visibleTextCount: 3, textLogCount: kind === "entry" ? 2 : 0 };
+      const data = { ...makeData({ items, edges, scope }), inputRecords };
+      const chains = railChainsFor(data, true, { missing: false, filtered: false }, null);
+      useEvtxStore.setState({ sourceMode: "files", records: [...inputRecords].reverse(),
+        selectedChannels: new Set([file]), timeWindow: "all" });
+      useEvtxLayoutStore.setState({ activeView: "grouped", railTab: "chains" });
+      render(<EvtxInsightsRail summary={null} records={inputRecords} chains={chains} />);
+      const card = within(screen.getByRole("article"));
+      fireEvent.click(card.getByRole("button", { name: "Show in table" }));
+      const applied = useEvtxStore.getState().recordScope;
+      if (kind === "entry") {
+        expect(applied).toBeNull();
+        expect(useEvtxLayoutStore.getState().activeView).toBe("grouped");
+        const alert = card.getByRole("alert");
+        expect(alert).toHaveTextContent("2 entries of this chain could not be matched to a record.");
+        expect(alert).not.toHaveTextContent(/not loaded/i);
+        return;
+      }
+      expect(useEvtxLayoutStore.getState().activeView).toBe("table");
+      expect(applied?.records.size).toBe(2);
+      for (const row of originals) expect(applied?.records.has(row)).toBe(true);
+      expect(applied?.records.has(twin)).toBe(false);
+      expect(applied?.references).toHaveLength(2);
+      expect(applied?.counts.unresolved ?? 0).toBe(0);
+    });
+
+    it("withdraws the selected Chain only when its submitted event is disputed outside the lookup", () => {
+      const pair = positionedPair();
+      const records = [recordFor(2), recordFor(1)];
+      useEvtxStore.setState({ records, selectedRecordId: 1 });
+      useEvtxLayoutStore.setState({ railTab: "chains" });
+      const data = { ...makeData(pair), inputRecords: records };
+      const chains = railChainsFor(data, true, { missing: false, filtered: false }, null);
+      const rail = (ordinal: number) => (
+        <EvtxInsightsRail summary={SUMMARY} records={records} chains={chains} disputedOrdinals={new Set([ordinal])} />
+      );
+      const { rerender } = render(rail(0));
+      const card = () => within(screen.getByRole("tabpanel", { name: /^Chains/ })).getByRole("article");
+      expect(card()).toHaveAttribute("aria-current", "true");
+      rerender(rail(1));
+      expect(card()).not.toHaveAttribute("aria-current");
+      expect(card()).not.toHaveAccessibleName(/contains the selected entry/);
+      expect(within(card()).getAllByRole("listitem")).toHaveLength(2);
+    });
+
+    it("withholds the selection when the steps are loaded but the origin lookup is unavailable", () => {
+      useEvtxStore.setState({ selectedRecordId: 1 });
+      const card = show({ ...positionedPair(), unplaced: { unplacedListComplete: false } }).getByRole("article");
+      expect(within(card).getAllByRole("listitem")).toHaveLength(2);
+      expect(card).not.toHaveAttribute("aria-current");
+      expect(card).not.toHaveAccessibleName(/contains the selected entry/);
+    });
+
+    it.each(["exact", "candidate"] as const)("shows %s steps in recorded time order with kind, level and message", (strength) => {
+      const file = "C:\\Logs\\AppEnforce.log";
+      const line: TimelineItem = {
+        timestampMs: T0 + 3_000, severity: "warning", message: "log line 9",
+        origin: { kind: "log", file, component: null, line: 9, source: file, machine: null, bundle: null, recordId: 9 },
+      };
+      const id = timelineOriginId(line.origin);
+      const panel = show({
+        items: [eventItem(1, T0 + 6_000, "info", "last ok"), line, eventItem(3, T0, "error", "first failed")],
+        edges: [synthetic("e1", rid(1), id, strength), synthetic("e2", id, rid(3), strength)],
+      });
+      const card = within(panel.getByRole("article"));
+      const steps = within(card.getByRole("list")).getAllByRole("listitem");
+      expect(steps).toHaveLength(3);
+      const expected = [
+        ["10:20:00", "Error", "Windows event", "EVT", "first failed"],
+        ["10:20:03", "Warning", "Text log line", "LOG", "log line 9"],
+        ["10:20:06", "Information", "Windows event", "EVT", "last ok"],
+      ] as const;
+      expected.forEach(([clock, level, kind, chip, message], index) => {
+        const step = steps[index];
+        if (!step) throw new Error("Missing chain step");
+        const row = within(step);
+        expect(row.getByText(clock)).toBeVisible();
+        expect(row.getByRole("img", { name: level })).toBeVisible();
+        expect(row.getByRole("img", { name: kind })).toHaveTextContent(chip);
+        expect(row.getByText(message)).toBeVisible();
+      });
+    });
+
+    it("renders six steps without reading the seventh message from an assembled chain", () => {
+      const ids = Array.from({ length: 100 }, (_, i) => i + 1);
+      const records = ids.map(recordFor);
+      const data = makeData({
+        edges: ids.slice(1).map((n) => synthetic(`e${n}`, rid(n - 1), rid(n))),
+        items: ids.map((n) => eventItem(n, T0 + n * 1_000)),
+      });
+      const chains = railChainsFor({ ...data, inputRecords: records }, true, { missing: false, filtered: false }, null);
+      const seventh = data.itemsById.get(rid(7));
+      if (!seventh) throw new Error("Missing seventh chain member");
+      const read = vi.fn().mockReturnValue(seventh.message);
+      Object.defineProperty(seventh, "message", { get: read });
+      useEvtxStore.setState({ records, timeZoneMode: "utc" });
+      useEvtxLayoutStore.setState({ railTab: "chains" });
+      render(<EvtxInsightsRail summary={null} records={records} chains={chains} />);
+      const card = within(screen.getByRole("article"));
+      expect(card.getAllByRole("listitem")).toHaveLength(6);
+      expect(card.getByText("message 6")).toBeVisible();
+      expect(card.getByText("+94 more")).toBeVisible();
+      expect(read).not.toHaveBeenCalled();
+    });
+
+    it("flags only the projected step when a genuine message has identical text", () => {
+      const message = "Message omitted by the analysis transport limit";
+      const panel = show({
+        edges: fixtureEdges("exactPair"),
+        items: [
+          { ...eventItem(1, T0, "info", message), messageProjected: true },
+          { ...eventItem(2, T0 + 1_000, "info", message), messageProjected: false },
+        ],
+      });
+      const [projected, genuine] = within(panel.getByRole("article")).getAllByRole("listitem");
+      if (!projected || !genuine) throw new Error("Missing chain steps");
+      expect(within(projected).getByText(message)).toBeVisible();
+      expect(within(genuine).getByText(message)).toBeVisible();
+      const flag = within(projected).getByText("Projected message");
+      expect(flag).toBeVisible();
+      expect(isInaccessible(flag)).toBe(false);
+      expect(within(genuine).queryByText("Projected message")).toBeNull();
+    });
+
+    it("counts only loaded steps beyond six and keeps missing positions separate", () => {
+      const ids = Array.from({ length: 9 }, (_, i) => i + 1);
+      const panel = show({
+        edges: ids.slice(1).map((n) => synthetic(`e${n}`, rid(n - 1), rid(n))),
+        items: ids.slice(0, 8).reverse().map((n) => eventItem(n, T0 + n * 1_000)),
+      });
+      const card = within(panel.getByRole("article"));
+      const steps = within(card.getByRole("list")).getAllByRole("listitem");
+      expect(steps).toHaveLength(6);
+      steps.forEach((step, index) => expect(step).toHaveTextContent(`message ${index + 1}`));
+      expect(card.getByText("+2 more")).toBeVisible();
+      expect(card.getByText(/1 of 9 entries has no loaded timeline position/)).toBeVisible();
+      expect(card.queryByText(/no timestamp/i)).toBeNull();
+    });
+
+    it("withholds steps for ambiguous, blocked, unsupported and unpositioned rows", () => {
+      const edges = [
+        ...fixtureEdges("pairAndGroupDisjoint").map((edge) => edge.strength === "exact" ? { ...edge, evidence: [] } : edge),
+        ...fixtureEdges("gappedPair", 10),
+      ];
+      const panel = show({
+        edges: [...edges, ...fixtureEdges("exactPair", 20)],
+        items: idsOf(edges).map((id) => eventItem(numberOf(id), T0 + numberOf(id) * 1_000)),
+      });
+      const cards = panel.getAllByRole("article");
+      expect(cards).toHaveLength(4);
+      expect(panel.getByText("Ambiguous")).toBeVisible();
+      expect(panel.getByText("Coverage blocked")).toBeVisible();
+      expect(panel.getByText(/does not establish an exact link/)).toBeVisible();
+      expect(panel.getByText("No loaded timeline position")).toBeVisible();
+      for (const card of cards) expect(within(card).queryByRole("list")).toBeNull();
+      expect(panel.queryByText(/no timestamp/i)).toBeNull();
+    });
+
+    function pairRail() {
+      const records = [recordFor(2), recordFor(1)];
+      useEvtxStore.setState({ records });
+      useEvtxLayoutStore.setState({ railTab: "chains" });
+      const data = { ...makeData(positionedPair()), inputRecords: records };
+      const rail = (current: boolean) => {
+        const chains = railChainsFor(data, current, { missing: false, filtered: false }, null);
+        return <EvtxInsightsRail summary={null} records={records} chains={chains} />;
+      };
+      return { data, rail };
+    }
+
+    it.each(["Show in table", "Open in correlation view", "outside"])(
+      "preserves focus when refreshing Chains with focus on %s", (owner) => {
+        const { rail } = pairRail();
+        render(<button type="button">Outside Chains</button>);
+        const outside = screen.getByRole("button", { name: "Outside Chains" });
+        const { rerender } = render(rail(true));
+        const action = screen.getByRole("button", { name: owner === "outside" ? "Show in table" : owner });
+        action.focus();
+        expect(action).toHaveFocus();
+        if (owner === "outside") {
+          outside.focus();
+          expect(outside).toHaveFocus();
+        }
+        rerender(rail(false));
+        const panel = screen.getByRole("tabpanel", { name: "Chains" });
+        expect(panel).toBeVisible();
+        expect(action).not.toBeInTheDocument();
+        expect(tab("Chains")).toHaveAttribute("aria-selected", "true");
+        expect(owner === "outside" ? outside : panel).toHaveFocus();
+      },
+    );
+
+    it.each(["blur", "background"])("leaves focus alone when refreshing Chains after %s", (mode) => {
+      const { rail } = pairRail();
+      const { rerender } = render(rail(true));
+      const action = screen.getByRole("button", { name: "Show in table" });
+      action.focus();
+      expect(action).toHaveFocus();
+      if (mode === "blur") action.blur();
+      const active = vi.spyOn(document, "hasFocus").mockReturnValue(mode !== "background");
+      try {
+        rerender(rail(false));
+        expect(action).not.toBeInTheDocument();
+        expect(screen.getByRole("tabpanel", { name: "Chains" })).toBeVisible();
+        expect(document.activeElement).toBe(document.body);
+      } finally {
+        active.mockRestore();
+      }
+    });
+
+    it("skips hidden Chains cards and message reads across selection changes until the rail reopens", () => {
+      const { data, rail } = pairRail();
+      const first = data.itemsById.get(rid(1));
+      if (!first) throw new Error("Missing first chain member");
+      const read = vi.fn().mockReturnValue(first.message);
+      Object.defineProperty(first, "message", { get: read });
+      useEvtxLayoutStore.getState().setPanel("insights", false);
+      render(rail(true));
+      act(() => useEvtxStore.setState({ selectedRecordId: 1 }));
+      expect.soft(document.getElementById(evtxRailPanelId("chains"))?.querySelector("article") ?? null).toBeNull();
+      expect.soft(read).not.toHaveBeenCalled();
+      expect(useEvtxLayoutStore.getState().railTab).toBe("chains");
+
+      act(() => useEvtxLayoutStore.getState().setPanel("insights", true));
+      const panel = screen.getByRole("tabpanel", { name: /^Chains/ });
+      expect(within(panel).getByRole("article")).toHaveAttribute("aria-current", "true");
+      expect(within(panel).getByText("message 1")).toBeVisible();
+      expect(read).toHaveBeenCalled();
+    });
+
+    it("withholds steps from a retained model while the next input loads", () => {
+      const panel = show({
+        items: [eventItem(1, T0), eventItem(2, T0 + 1_000)], edges: fixtureEdges("exactPair"), updating: true,
+      }, false);
+      expect(panel.getByRole("status")).toHaveTextContent("Updating correlation");
+      expect(panel.queryByRole("listitem")).toBeNull();
+      expect(panel.queryByText("message 1")).toBeNull();
+    });
+  });
+
+  it("restores Chains without a count or an empty-result claim when analysis is unavailable", () => {
+    useEvtxLayoutStore.setState({ railTab: "chains" });
+    useEvtxStore.setState({ records: [] });
+    render(<EvtxInsightsRail summary={null} records={[]} />);
+
+    expect(tab("Chains")).toHaveAttribute("aria-selected", "true");
+    expect(tab("Insights")).toHaveAttribute("aria-selected", "false");
+    const panel = screen.getByRole("tabpanel", { name: "Chains" });
+    expect(panel).toBeVisible();
+    expect(panel).toHaveTextContent("No event analysis is available. Load events to see correlation.");
+    expect(panel).not.toHaveTextContent("No linked events.");
+    expect(within(panel).queryByRole("button", { name: /Open in correlation view/i })).toBeNull();
   });
 
   it("shows the empty details prompt when Details is opened with no selection", () => {

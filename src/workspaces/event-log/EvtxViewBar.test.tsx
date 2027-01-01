@@ -115,7 +115,7 @@ describe("EvtxViewBar", () => {
     expect(useEvtxLayoutStore.getState().panels.channels).toBe(false);
   });
 
-  it("ships Insights as a normal toggle and the Correlation dock disabled, with the reason as a description", () => {
+  it("toggles Insights and the Correlation dock independently", () => {
     seedChannels();
     render(<EvtxViewBar nowEpoch={0} />);
     const insights = screen.getByRole("button", { name: "Insights" });
@@ -127,13 +127,13 @@ describe("EvtxViewBar", () => {
     fireEvent.click(insights);
     expect(insights).toHaveAttribute("aria-pressed", "true");
 
-    const reason = "Available when the correlation dock ships";
     const dock = screen.getByRole("button", { name: "Correlation dock" });
     expect(dock).toHaveAttribute("aria-pressed", "false");
-    expect(dock).toHaveAttribute("aria-disabled", "true");
-    expect(dock).not.toHaveAttribute("title");
-    expect(dock).toHaveAccessibleDescription(reason);
-    expect(screen.getAllByText(reason)).toHaveLength(1);
+    expect(dock).not.toHaveAttribute("aria-disabled");
+    expect(dock).not.toHaveAccessibleDescription();
+    fireEvent.click(dock);
+    expect(dock).toHaveAttribute("aria-pressed", "true");
+    expect(useEvtxLayoutStore.getState().panels.dock).toBe(true);
     fireEvent.click(dock);
     expect(dock).toHaveAttribute("aria-pressed", "false");
     expect(useEvtxLayoutStore.getState().panels).toEqual({

@@ -218,6 +218,18 @@ describe("DsregcmdWorkspace fixtures", () => {
     }
   });
 
+  it("#862 preserves the PRT acronym in a qualified verdict tooltip", () => {
+    const result = analysisResult();
+    result.derived.captureConfidence = "medium";
+    useDsregcmdStore.getState().setResults("Synthetic PRT capture", result, sourceContext("file"));
+    render(<DsregcmdWorkspace />);
+
+    const status = within(screen.getByRole("list", { name: "Status" }));
+    expect(status.getByText("PRT").parentElement).toHaveAttribute(
+      "aria-description", expect.stringMatching(/^Based on this capture, PRT looks stale/),
+    );
+  });
+
   it("#863 ranks Findings by severity and preserves engine order within ties", () => {
     seedReady(false);
     const store = useDsregcmdStore.getState();
@@ -271,7 +283,19 @@ describe("DsregcmdWorkspace fixtures", () => {
     expect(screen.queryByText("MDM Signals")).toBeNull();
     expect(screen.getByRole("heading", { level: 2, name: "Findings" })).toBeVisible();
     expect(screen.getByText("4 · ranked by severity")).toBeVisible();
-    expect(screen.getByText("How to read the verdict")).toBeVisible();
+    const guide = screen.getByRole("button", { name: "How to read this page" });
+    const exports = screen.getByRole("region", { name: "Export" });
+    expect(exports.compareDocumentPosition(guide) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(screen.queryByText("Explainer")).toBeNull();
+    expect(guide).toHaveAttribute("aria-expanded", "false");
+    const notes = ["How to read the verdict", "When the capture may mislead", "Suggested next step"];
+    for (const note of notes) expect(screen.queryByText(note)).toBeNull();
+    fireEvent.click(guide);
+    expect(guide).toHaveAttribute("aria-expanded", "true");
+    for (const note of notes) expect(screen.getByText(note)).toBeVisible();
+    fireEvent.click(guide);
+    expect(guide).toHaveAttribute("aria-expanded", "false");
+    for (const note of notes) expect(screen.queryByText(note)).toBeNull();
     expect(screen.queryByText("What the health cards mean")).not.toBeInTheDocument();
     const stalePrtCard = screen.getAllByRole("article").find(
       (card) => within(card).queryByText("Azure AD PRT appears stale") !== null,
@@ -281,8 +305,18 @@ describe("DsregcmdWorkspace fixtures", () => {
     }
     const stalePrtContent = within(stalePrtCard);
     expect(stalePrtContent.getByText("Evidence")).toBeInTheDocument();
-    expect(stalePrtContent.getByText("Next checks")).toBeInTheDocument();
-    expect(stalePrtContent.getByText("Suggested fixes")).toBeInTheDocument();
+    const store = useDsregcmdStore.getState();
+    const result = store.result;
+    assert.isNotNull(result);
+    const [prt] = result.diagnostics;
+    expect(stalePrtCard).toHaveTextContent(`Next: ${prt.nextChecks[0]}`);
+    const name = `Suggested fixes (${prt.suggestedFixes.length})`;
+    fireEvent.click(stalePrtContent.getByRole("button", { name, expanded: false }));
+    for (const fix of prt.suggestedFixes) expect(stalePrtContent.getByText(fix)).toBeVisible();
+    act(() => { store.setResults(store.rawInput, result, store.sourceContext); });
+    const refreshed = screen.getAllByRole("article").find((card) => within(card).queryByText(prt.title));
+    assert.isDefined(refreshed);
+    expect(within(refreshed).getByRole("button", { name, expanded: false })).toBeVisible();
   });
 
   it.each(["capture", "file"] as const)(
@@ -446,6 +480,195 @@ describe("DsregcmdWorkspace fixtures", () => {
     expect(osGroup().queryByText(/All fields in this group/)).not.toBeInTheDocument();
     expect(osGroup().queryByText("Product Name")).not.toBeInTheDocument();
     expect(screen.getByText("Proxy Enabled").parentElement).toHaveTextContent("No");
+  });
+
+  it.each([
+    [0, "Open event logs", false],
+    [1, "View 1 linked event", false],
+    [2, "View 2 linked events", false],
+    [1, "View 1 linked event", true],
+  ] as const)("#863 counts %i distinct available analyzer links (%s, duplicate entry=%s)", (count, label, duplicate) => {
+    const result = analysisResult();
+    const events = result.eventLogAnalysis;
+    assert.isNotNull(events);
+    const issue = {
+      ...buildDiagnostic({ id: "drs-discovery-code", severity: "Error", evidence: ["Client ErrorCode : 0x801c0021"] }),
+      title: "Discovery failed", relatedErrorCodes: ["0x801c0021"],
+    };
+    const [prt] = result.diagnostics;
+    result.diagnostics = [issue, prt];
+    const first = events.entries[0];
+    first.message = "Discovery failed: 0x801C0021";
+    events.entries.push({ ...first, id: 17, severity: "Warning", message: "Discovery retry: 0x801C0021" });
+    events.totalEntryCount = 2;
+    events.warningEntryCount = 1;
+    events.channelSummaries[0].entryCount = 2;
+    events.channelSummaries[0].warningCount = 1;
+    if (events.liveQuery) events.liveQuery.channels[0].entryCount = 2;
+    const link = {
+      eventLogEntryId: first.id, linkedDiagnosticId: issue.id, linkedIntuneEventId: null,
+      correlationKind: "ErrorCodeMatch", timeDeltaSecs: null,
+    } as const;
+    const second = { ...link, eventLogEntryId: 17 };
+    events.correlationLinks = [
+      { ...link, eventLogEntryId: first.eventId },
+      { ...second, linkedDiagnosticId: "other-rule" },
+      { ...second, correlationKind: "TimeWindowChannelMatch" },
+      { ...second, linkedDiagnosticId: null, linkedIntuneEventId: 7 },
+    ];
+    if (count > 0) events.correlationLinks.push(link, { ...link });
+    if (count === 2 || duplicate) events.correlationLinks.push(second);
+    if (duplicate) {
+      events.entries.push({ ...first, severity: "Information", message: "Unrelated information" });
+      events.totalEntryCount++;
+      events.channelSummaries[0].entryCount++;
+      if (events.liveQuery) events.liveQuery.channels[0].entryCount++;
+    }
+    useDsregcmdStore.getState().setResults(issue.evidence[0], result, sourceContext());
+    render(<DsregcmdWorkspace />);
+
+    const finding = (title: string) => {
+      const card = screen.getAllByRole("article").find((node) => within(node).queryByText(title));
+      assert.isDefined(card);
+      return within(card);
+    };
+    const card = finding(issue.title);
+    expect(card.getByRole("button", { name: "View raw lines" })).toBeVisible();
+    expect(finding(prt.title).getByRole("button", { name: "Open event logs" })).toBeVisible();
+    expect(finding(prt.title).queryByRole("button", { name: /linked events?/i })).toBeNull();
+    const open = card.getByRole("button", { name: label });
+    expect(card.getAllByRole("button", { name: /open event logs|linked events?/i })).toHaveLength(1);
+    open.focus();
+    fireEvent.keyDown(open, { key: "Enter" });
+    fireEvent.click(open, { detail: 0 });
+    expect(screen.getByRole("button", { name: "Back to analysis" })).toHaveFocus();
+    if (duplicate) {
+      const entries = within(screen.getByRole("list", { name: "Event log entries" }));
+      expect(entries.getByRole("listitem")).toHaveTextContent(events.entries[1].message);
+    } else {
+      expect(screen.getByText(first.message)).toBeVisible();
+    }
+  });
+
+  it.each(["Back or a new result", "one sidebar click"] as const)("#863 isolates linked entries from existing filters and clears the scope on %s", (exit) => {
+    const result = analysisResult();
+    const events = result.eventLogAnalysis;
+    assert.isNotNull(events);
+    const issue = {
+      ...buildDiagnostic({ id: "drs-discovery-code", severity: "Error", evidence: ["Client ErrorCode : 0x801c0021"] }),
+      relatedErrorCodes: ["0x801c0021"],
+    };
+    result.diagnostics = [issue, result.diagnostics[0]];
+    const [unrelated] = events.entries;
+    const system = events.liveQuery?.channels.find((channel) => channel.channel === "SystemLog");
+    assert.isDefined(system);
+    const { channel, channelDisplay, sourceFile } = system;
+    events.entries.push(
+      { ...unrelated, id: 17, channel, channelDisplay, sourceFile, message: "Discovery failed: 0x801C0021" },
+      { ...unrelated, id: 23, severity: "Warning", message: "Discovery retry: 0x801C0021" },
+    );
+    events.totalEntryCount = 3;
+    events.errorEntryCount = 2;
+    events.warningEntryCount = 1;
+    events.channelSummaries[0].entryCount = 2;
+    events.channelSummaries[0].warningCount = 1;
+    events.channelSummaries.push({
+      channel, channelDisplay, sourceFile, entryCount: 1, errorCount: 1, warningCount: 0, timestampBounds: events.timestampBounds,
+    });
+    if (events.liveQuery) {
+      events.liveQuery.channels[0].entryCount = 2;
+      events.liveQuery.channelsWithResultsCount = 2;
+      system.status = "Success";
+      system.entryCount = 1;
+    }
+    events.correlationLinks = [17, 23].map((eventLogEntryId) => ({
+      eventLogEntryId, linkedDiagnosticId: issue.id, linkedIntuneEventId: null,
+      correlationKind: "ErrorCodeMatch", timeDeltaSecs: null,
+    }));
+    const store = useDsregcmdStore.getState();
+    store.setResults(issue.evidence[0], result, sourceContext());
+    store.setEventLogFilterChannel("AadOperational");
+    store.setEventLogFilterSeverity("Error");
+    render(
+      <>
+        {exit === "one sidebar click" && <DsregcmdSidebar />}
+        <DsregcmdWorkspace />
+      </>,
+    );
+
+    const click = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
+    const entries = () => within(screen.getByRole("list", { name: "Event log entries" }));
+    click("View 2 linked events");
+    expect(entries().getByText(events.entries[1].message)).toBeVisible();
+    expect(entries().getByText(events.entries[2].message)).toBeVisible();
+    expect(entries().queryByText(unrelated.message)).toBeNull();
+
+    if (exit === "one sidebar click") {
+      const nav = within(screen.getByRole("navigation", { name: "Source and sections" }));
+      fireEvent.click(nav.getByRole("link", { name: /^Event logs/ }));
+    } else {
+      click("Back to analysis");
+      click("Open event logs");
+    }
+    expect(screen.getByRole("combobox", { name: "Channel:" })).toHaveValue("AadOperational");
+    expect(screen.getByRole("combobox", { name: "Severity:" })).toHaveValue("Error");
+    expect(screen.getByText("1 of 3 entries")).toBeVisible();
+    expect(entries().getByRole("listitem")).toHaveTextContent(unrelated.message);
+    if (exit === "one sidebar click") return;
+
+    click("Back to analysis");
+    click("View 2 linked events");
+    const next = analysisResult();
+    assert.isNotNull(next.eventLogAnalysis);
+    next.eventLogAnalysis.entries[0].message = "Replacement capture entry";
+    act(() => store.setResults("replacement", next, sourceContext()));
+    expect(entries().getByRole("listitem")).toHaveTextContent("Replacement capture entry");
+  });
+
+  it("#863 opens Event Logs from a finding while retaining its verified raw action", () => {
+    const result = analysisResult();
+    const [prt] = result.diagnostics;
+    useDsregcmdStore.getState().setResults(prt.evidence[0], result, sourceContext());
+    render(<DsregcmdWorkspace />);
+
+    const cards = screen.getAllByRole("article");
+    const finding = cards.find((card) => within(card).queryByText(prt.title));
+    assert.isDefined(finding);
+    expect(within(finding).getByRole("button", { name: "View raw lines" })).toBeVisible();
+    for (const card of cards) {
+      expect(within(card).getByRole("button", { name: "Open event logs" })).toBeVisible();
+      expect(within(card).queryByRole("button", { name: /(?:related|linked) events?/i })).toBeNull();
+    }
+
+    const open = within(finding).getByRole("button", { name: "Open event logs" });
+    open.focus();
+    expect(open).toHaveFocus();
+    // JSDOM needs the native button's keyboard activation click supplied explicitly.
+    fireEvent.keyDown(open, { key: "Enter" });
+    fireEvent.click(open, { detail: 0 });
+    const back = screen.getByRole("button", { name: "Back to analysis" });
+    expect(back).toBeVisible();
+    expect(back).toHaveFocus();
+    expect(screen.getByRole("combobox", { name: "Channel:" })).toHaveValue("All");
+    expect(screen.getByText("PRT refresh failed")).toBeVisible();
+    expect(screen.queryByRole("region", { name: "Raw input" })).toBeNull();
+  });
+
+  it("#863 omits finding event actions without event-log analysis and keeps matched raw lines", () => {
+    const result = analysisResult();
+    const [prt] = result.diagnostics;
+    useDsregcmdStore.getState().setResults(
+      prt.evidence[0], { ...result, eventLogAnalysis: null }, sourceContext(),
+    );
+    render(<DsregcmdWorkspace />);
+
+    const cards = screen.getAllByRole("article");
+    const finding = cards.find((card) => within(card).queryByText(prt.title));
+    assert.isDefined(finding);
+    expect(within(finding).getByRole("button", { name: "View raw lines" })).toBeVisible();
+    for (const card of cards) {
+      expect(within(card).queryByRole("button", { name: /open event logs|(?:related|linked) events?/i })).toBeNull();
+    }
   });
 
   it("DSREG-005 shows the Event Logs surface with channel and severity filters", () => {

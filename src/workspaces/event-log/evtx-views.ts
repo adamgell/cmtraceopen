@@ -14,8 +14,7 @@
  * as written is skipped and counted, never approximated: `sanitizeCriteria` quietly turns an
  * unknown level list into every level, a missing or unknown window into 24 hours and an unknown
  * quick-filter mode into "One string", and a view that did that would not filter the way its author
- * meant. So a view must carry every key (except the optional channel list), and the only value
- * coerced is a layout panel this build cannot show yet (`dock: true` reads as `false`).
+ * meant. A view must carry every key except the optional channel list.
  */
 import {
   DEFAULT_QUICK_FILTER,
@@ -26,9 +25,8 @@ import {
   type EvtxQuickFilter,
 } from "./evtx-filter";
 import {
-  EVTX_PANELS_AVAILABLE,
+  EVTX_PANEL_IDS,
   EVTX_VIEW_IDS,
-  type EvtxPanelId,
   type EvtxPanels,
   type EvtxViewId,
 } from "./evtx-layout-store";
@@ -80,8 +78,6 @@ export type EvtxView =
  * storage is an untrusted boundary.
  */
 const VIEW_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-
-const ALL_PANELS = Object.keys(EVTX_PANELS_AVAILABLE) as EvtxPanelId[];
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -261,16 +257,10 @@ export interface EvtxLayoutSource {
   panels: EvtxPanels;
 }
 
-/** The layout as a view keeps it: named fields only. A panel that cannot be shown yet is off. */
+/** A saved view carries only the active view and panel visibility. */
 export function captureLayout(source: EvtxLayoutSource): EvtxViewLayout {
-  return {
-    activeView: source.activeView,
-    panels: {
-      channels: EVTX_PANELS_AVAILABLE.channels && source.panels.channels,
-      insights: EVTX_PANELS_AVAILABLE.insights && source.panels.insights,
-      dock: EVTX_PANELS_AVAILABLE.dock && source.panels.dock,
-    },
-  };
+  const { channels, insights, dock } = source.panels;
+  return { activeView: source.activeView, panels: { channels, insights, dock } };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -311,12 +301,10 @@ function readLayout(raw: unknown): { ok: true; layout: EvtxViewLayout | null } |
   const activeView = EVTX_VIEW_IDS.find((id) => id === raw.activeView);
   if (activeView === undefined || !isRecord(raw.panels)) return { ok: false };
   const panels = {} as EvtxPanels;
-  for (const id of ALL_PANELS) {
+  for (const id of EVTX_PANEL_IDS) {
     const value = raw.panels[id];
     if (typeof value !== "boolean") return { ok: false };
-    // A panel that cannot be shown in this build is off, as in the layout store. Not a skip: it
-    // changes what is laid out, never what is filtered, and a later build may export it on.
-    panels[id] = EVTX_PANELS_AVAILABLE[id] && value;
+    panels[id] = value;
   }
   return { ok: true, layout: { activeView, panels } };
 }
@@ -327,7 +315,7 @@ function readLayout(raw: unknown): { ok: true; layout: EvtxViewLayout | null } |
  * Rebuilt from explicit keys: the name, `sanitizeCriteria` of the criteria, and the layout. The
  * transient criteria, an id, `builtIn` and any other key the input carries are not copied. The input
  * must carry every key it is rebuilt with (only `selectedChannels` may be absent), so nothing in the
- * result is a default. The one value coerced rather than refused is a panel this build cannot show.
+ * result is a default.
  */
 export function sanitizeViewBody(input: unknown): EvtxViewBody | null {
   if (!isRecord(input)) return null;
