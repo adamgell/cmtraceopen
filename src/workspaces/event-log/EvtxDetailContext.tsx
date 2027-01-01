@@ -103,10 +103,11 @@ export function EvtxDetailContext({
   const sizes = correlationSizes(useUiStore((s) => s.logListFontSize));
   const timeZoneMode = useEvtxStore((s) => s.timeZoneMode);
   const centerMs = hasUsableTimestamp(selection) ? selection.timestampEpoch : null;
-  const active = useMemo(
-    () => visible && status !== null && centerMs !== null && submitted.includes(selection),
-    [visible, status, centerMs, submitted, selection],
+  const showContext = useMemo(
+    () => visible && ((status === null && submitted.length === 0) || submitted.includes(selection)),
+    [visible, status, submitted, selection],
   );
+  const active = showContext && status !== null && centerMs !== null;
   const { window } = useEvtxCorrelationWindow({
     status, centerMs, active, halfWidthMs: DETAIL_CONTEXT_HALF_WIDTH_MS,
     expectedTotalItems: status?.totalItems,
@@ -120,17 +121,19 @@ export function EvtxDetailContext({
     [active, window, key, loaded, submitted, selection, disputedOrdinals, observedProcessIds],
   );
   const { links, targets, requestLinks, disclosure } = useWindowLinks(
-    context, window, loaded, submitted, disputedOrdinals, observedProcessIds,
+    context, active ? window : null, loaded, submitted, disputedOrdinals, observedProcessIds,
   );
   useEffect(() => {
     if (requestLinks && targets?.selectedId != null) return requestLinks(targets.selectedId, new Set(targets.peers.keys()));
   }, [requestLinks, targets]);
-  if (!active || centerMs === null) return null;
+  if (!showContext) return null;
 
-  const zone = timeZoneLabel(timeZoneMode, centerMs);
+  const zone = active ? timeZoneLabel(timeZoneMode, centerMs) : null;
   const offsetChanges = context?.rows.some((row) => timeZoneLabel(timeZoneMode, row.timestampMs) !== zone);
   let notice: string | null = null;
-  if (!context) notice = "Reading context…";
+  if (centerMs === null) notice = "This record has no usable timestamp and cannot be placed on the timeline.";
+  else if (status === null) notice = "Event analysis is currently unavailable.";
+  else if (!context) notice = "Reading context…";
   else if (window?.error) {
     notice = context.rows.length > 0
       ? "Partial context. The read failed and closer entries may be missing."
@@ -142,9 +145,11 @@ export function EvtxDetailContext({
     <section aria-label={heading} style={{ flexShrink: 0, minWidth: 0, color: text.primary }}>
       <div style={{ display: "flex", alignItems: "baseline", flexWrap: "wrap", columnGap: "6px" }}>
         <div style={headingStyle}>{heading}</div>
-        <span style={{ marginLeft: "auto", fontSize: sizes.label, color: text.secondary }}>
-          events + text logs{!offsetChanges && ` · ${zone}`}
-        </span>
+        {zone !== null && (
+          <span style={{ marginLeft: "auto", fontSize: sizes.label, color: text.secondary }}>
+            events + text logs{!offsetChanges && ` · ${zone}`}
+          </span>
+        )}
       </div>
       {notice && <div style={{ color: text.secondary }}>{notice}</div>}
       {context && context.rows.length > 0 && context.selected === null && (
@@ -152,7 +157,7 @@ export function EvtxDetailContext({
       )}
       {disclosure && <div style={{ color: text.secondary }}>{disclosure.strengthNote}</div>}
       {disclosure?.textLogNote && <div style={{ color: text.secondary }}>{disclosure.textLogNote}</div>}
-      {context && context.rows.length > 0 && (
+      {context && centerMs !== null && context.rows.length > 0 && (
         <ol style={{
           listStyle: "none", padding: 0, margin: 0, overflow: "hidden", lineHeight: 1.4,
           backgroundColor: tokens.colorNeutralBackground1,

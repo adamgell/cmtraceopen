@@ -2175,6 +2175,76 @@ describe("EventLogWorkspace status summary", () => {
       expect(within(diagnosis()).queryByRole("button", { name: "Open correlation view" })).toBeNull();
     });
 
+    it.each(["missing timestamp", "no analysis session"] as const)("opens Correlation from Details with Enter despite %s", async (reason) => {
+      const { DEFAULT_CORRELATION_WINDOW_DEPS } = await import("./evtx-correlation-window");
+      const first = recordFor(1);
+      const second = recordFor(2);
+      const untimed = reason === "missing timestamp";
+      const selected = untimed ? { ...second, timestamp: "", timestampEpoch: null } : second;
+      loadFiles([first, selected]);
+      useEvtxStore.setState({ selectedRecordId: selected.id });
+      const layout = useEvtxLayoutStore.getState();
+      layout.setPanel("dock", false);
+      layout.setRailTab("details");
+      const build = vi.mocked(buildEventLogAnalysisSession).mockClear();
+      if (untimed) {
+        const result = sessionResult("00000000-0000-4000-8000-000000000843", 1);
+        const status = { ...result.status, totalItems: 1, eventItems: 1, totalUnplaced: 1 };
+        const origin = eventItem(second.eventRecordId, second.timestampEpoch).origin;
+        if (origin.kind !== "event") throw new Error("Expected an event fixture");
+        build.mockResolvedValueOnce({
+          ...result, status, initialPage: {
+            ...status, offset: 0, nextOffset: null, serializedBytes: 1_024,
+            items: [eventItem(first.eventRecordId, first.timestampEpoch)],
+            unplacedPreview: [{
+              reason: "missingTimestamp", message: selected.message,
+              origin: { ...origin, inputOrdinal: 1 },
+            }],
+            edgesPreview: [], coverageGapsPreview: [], coverageGapSources: { sources: [], totalSources: 0 },
+          },
+        });
+      } else {
+        build.mockRejectedValueOnce(new Error("session unavailable"));
+      }
+      const query = vi.spyOn(DEFAULT_CORRELATION_WINDOW_DEPS, "queryWindow");
+      vi.useFakeTimers();
+      onTestFinished(() => { query.mockRestore(); vi.useRealTimers(); });
+      render(<EventLogWorkspace />);
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_500); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+      expect(build).toHaveBeenCalledTimes(1);
+      if (untimed) expect(correlation().analysis).not.toBeNull();
+      else expect(correlation().analysis).toBeNull();
+      expect(query).not.toHaveBeenCalled();
+      const region = screen.getByRole("region", { name: "Context ±5 min" });
+      const context = within(region);
+      expect(region).toHaveTextContent(untimed ? /no (?:usable )?timestamp|timestamp is missing/i : /analysis/i);
+      expect(region).toHaveTextContent(untimed ? /cannot be placed|could not be placed|can't be placed/i : /unavailable|not (?:yet )?available|no .*analysis|not ready/i);
+      expect(region).not.toHaveTextContent(/1970-01-01|\d{2}:\d{2}:\d{2}|\bUTC\b|Reading context|No timeline entries/i);
+      expect(context.queryAllByRole("listitem")).toHaveLength(0);
+      expect(context.queryByRole("link")).toBeNull();
+      expect(context.queryByRole("img", { name: /link to selected event/i })).toBeNull();
+      const open = context.getByRole("button", { name: "Open full correlation timeline" });
+      expect(open).toBeInstanceOf(HTMLButtonElement);
+      expect(open).toBeEnabled();
+      expect(open.tabIndex).toBeGreaterThanOrEqual(0);
+      act(() => open.focus());
+      expect(open).toHaveFocus();
+      const enter = { key: "Enter", code: "Enter" };
+      // jsdom omits the native button's default keyboard click.
+      if (fireEvent.keyDown(open, enter)) fireEvent.click(open, { detail: 0 });
+      fireEvent.keyUp(document.activeElement ?? open, enter);
+      expect(screen.getByRole("tab", { name: "Correlation", selected: true })).toHaveFocus();
+      expect(useEvtxStore.getState().selectedRecordId).toBe(selected.id);
+      const panel = within(screen.getByRole("tabpanel", { name: "Correlation" }));
+      vi.useRealTimers();
+      if (!untimed) {
+        expect(await panel.findByRole("button", { name: "Retry" }, { timeout: 3_000 })).toBeEnabled();
+        expect(panel.getByRole("alert")).toHaveTextContent("session unavailable");
+      }
+      expect(build).toHaveBeenCalledTimes(1);
+    });
+
     it("reuses one session and confirms chain copies with Table Links hidden", async () => {
       const records = [recordFor(1), recordFor(2)];
       loadFiles(records);

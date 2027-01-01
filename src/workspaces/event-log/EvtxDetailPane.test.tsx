@@ -861,10 +861,18 @@ describe("EvtxDetailPane rail extras", () => {
     });
   });
 
-  it("does not show epoch zero for an undated selection", () => {
-    const undated = [rec(1, { timestamp: "", timestampEpoch: null })];
+  it.each(["Windows event", "archived log line"])("explains an undated %s without showing epoch zero", async (kind) => {
+    const label = "evidence.zip::logs/AppIntent.log";
+    const archive: Partial<EvtxRecord> = kind === "archived log line" ? {
+      originKind: "log", sourceLabel: label, channel: label, eventId: 0,
+      eventRecordIdText: "42", eventData: [{ name: "Line", value: "42" }], rawXml: "",
+    } : {};
+    const undated = [rec(1, { ...archive, timestamp: "", timestampEpoch: null })];
     useEvtxStore.setState({ records: undated });
-    render(<EvtxDetailPane visibleRecords={undated} />);
+    await act(async () => { render(<EvtxDetailPane visibleRecords={undated} />); });
+    const context = screen.getByRole("region", { name: "Context ±5 min" });
+    expect(context).toHaveTextContent("This record has no usable timestamp");
+    expect(context).not.toHaveTextContent(/this event/i);
     expect(screen.getByRole("region", { name: "Event log details" })).not.toHaveTextContent(
       "1970-01-01 00:00:00.000",
     );
