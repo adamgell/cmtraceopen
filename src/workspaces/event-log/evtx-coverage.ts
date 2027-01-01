@@ -341,13 +341,8 @@ export function retainDiagnosisCoverageGaps(gaps: EvtxCoverageGap[], limit: numb
   return [...gaps.filter(priority), ...gaps.filter((gap) => !priority(gap))].slice(0, limit);
 }
 
-/**
- * Builds the bounded coverage contract sent to operational diagnosis.
- *
- * Structured parser, manifest, and Live Tail gaps retain their exact kinds. The synthetic
- * final gap makes the frontend bound explicit before the backend applies its own limits.
- */
-export function mergeDiagnosisCoverageGaps(
+/** Combine typed source gaps and unmatched display messages before diagnosis applies its limit. */
+function sourceCoverageGaps(
   coverageDetails: readonly EvtxCoverageGap[],
   manifestCoverage: readonly EventLogSourceCoverage[],
   legacyCoverageGaps: readonly string[],
@@ -366,16 +361,26 @@ export function mergeDiagnosisCoverageGaps(
   const legacyGaps = legacyCoverageGaps
     .filter((gap) => !formattedCoverageGaps.has(gap.trim()))
     .map((gap) => legacyCoverageGap(gap, LEGACY_GAP_SOURCE));
-  const merged = mergeStructuredCoverageGaps(
-    [],
-    [
-      ...tailGaps.filter(isTailOmissionSummary),
-      ...coverageDetails,
-      ...typedManifestGaps,
-      ...tailGaps.filter((gap) => !isTailOmissionSummary(gap)),
-      ...legacyGaps,
-    ],
+  return [
+    ...tailGaps.filter(isTailOmissionSummary),
+    ...coverageDetails,
+    ...typedManifestGaps,
+    ...tailGaps.filter((gap) => !isTailOmissionSummary(gap)),
+    ...legacyGaps,
+  ];
+}
+
+/** Missing descriptions and watch-management diagnostics alone do not establish missing records. */
+export function hasUnreadSources(...inputs: Parameters<typeof sourceCoverageGaps>): boolean {
+  return sourceCoverageGaps(...inputs).some(({ kind }) =>
+    kind !== "empty" && kind !== "provider" && kind !== "tailStop" &&
+    kind !== "tailPollingFallback" && kind !== "tailDiagnosticsCoalesced",
   );
+}
+
+/** Deduplicate and bound diagnosis inputs, reporting any omitted gaps in the final entry. */
+export function mergeDiagnosisCoverageGaps(...inputs: Parameters<typeof sourceCoverageGaps>): EvtxCoverageGap[] {
+  const merged = mergeStructuredCoverageGaps([], sourceCoverageGaps(...inputs));
   if (merged.length <= MAX_DIAGNOSIS_COVERAGE_GAPS) return merged;
 
   const retained = retainDiagnosisCoverageGaps(merged, MAX_DIAGNOSIS_COVERAGE_GAPS - 1);

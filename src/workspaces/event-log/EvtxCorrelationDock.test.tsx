@@ -8,9 +8,12 @@ import type { LogEntry } from "../../types/log";
 import { buildEvtxVisualTokens, resolveToken } from "./evtx-visual-tokens";
 import EvtxCorrelationDock from "./EvtxCorrelationDock";
 import { useEvtxCorrelationStore } from "./evtx-correlation-store";
-import { eventItem, makeData, recordFor, rid, synthetic } from "./evtx-correlation-test-fixtures";
+import { coverageGapNotice, scopeDisclosure } from "./evtx-correlation-copy";
+import { CLEAR_GAPS, eventItem, makeData, recordFor, rid, synthetic } from "./evtx-correlation-test-fixtures";
+import { describeUnplaced, notPlacedLabel } from "./evtx-unplaced";
 import { DEFAULT_CORRELATION_WINDOW_DEPS as deps } from "./evtx-correlation-window";
 import { sanitizeLayout, useEvtxLayoutStore } from "./evtx-layout-store";
+import { formatCoverageGap } from "./evtx-coverage";
 import { useEvtxStore } from "./evtx-store";
 import { timelineOriginId } from "./unified-timeline";
 import { EvtxCorrelationProvider } from "./useEvtxCorrelation";
@@ -226,6 +229,8 @@ it("recenters, clears the prior chain and skips reads for an untimed selection",
   expect(screen.queryByTestId("lane-plot")).toBeNull();
 });
 
+const unreadSourcesNote = "Some sources were not fully read, so entries may be missing from this window.";
+
 it.each(["filtered out", "access denied"])("limits the single-entry notice to this view when Security is %s", async (mode) => {
   prepareDock();
   const center = recordFor(1);
@@ -255,7 +260,105 @@ it.each(["filtered out", "access denied"])("limits the single-entry notice to th
   expect(query).toHaveBeenCalledWith("session", center.timestampEpoch - 75_000, center.timestampEpoch + 75_000, expect.any(Number));
   expect.soft(dock()).not.toHaveTextContent(/No other sources/);
   expect(dock()).toHaveTextContent("No other entries in this view within ±75 s.");
+  const panel = within(dock());
+  expect(panel.queryByRole("button", { name: "Retry window" })).toBeNull();
+  expect(dock()).not.toHaveTextContent(/could not load all coverage gap sources/i);
+  if (denied) expect(panel.getByText(unreadSourcesNote, { exact: false })).toBeVisible();
+  else expect(dock()).not.toHaveTextContent(unreadSourcesNote);
 });
+
+it.each([
+  "filtered exact", "filtered without links", "unread coverage metadata",
+  "partial manifest", "provider warning", "provider overflow", "provider overflow with denial",
+  "tailStop", "tailPollingFallback", "empty source", "unplaced", "clean",
+] as const)(
+  "distinguishes analysis coverage from a window read failure (%s)", async mode => {
+    prepareDock();
+    const filtered = mode.startsWith("filtered");
+    const linked = mode === "filtered exact";
+    const placed = [1, 2].map(id => ({ ...recordFor(id), activityId: linked ? "key-pair" : null }));
+    const submitted = mode === "unplaced" ? [...placed, { ...recordFor(4), timestampEpoch: null }] : placed;
+    const records = filtered
+      ? [...submitted, ...Array.from({ length: 7 }, (_, i) => ({ ...recordFor(i + 3), channel: "Security" }))]
+      : submitted;
+    useEvtxStore.setState({ records, selectedRecordId: 1, isLoading: false, selectedChannels: new Set(["System"]) });
+    if (mode === "partial manifest") {
+      useEvtxStore.setState({
+        sourceMode: "files",
+        sourceManifest: {
+          entries: [{ sourceId: "system", kind: "file", path: placed[0].sourceLabel }],
+          coverage: [{ kind: "limitReached", path: placed[0].sourceLabel, reason: "reader stopped at 10000 events" }],
+        },
+      });
+    } else if (mode === "provider warning") {
+      useEvtxStore.setState({
+        sourceMode: "live",
+        coverageDetails: [{ source: "System", kind: "provider", reason: "provider message unavailable" }],
+        coverageGaps: ["System: provider message unavailable"],
+      });
+    } else if (mode === "provider overflow" || mode === "provider overflow with denial") {
+      // Distinct record IDs survive deduplication and exceed the 256-gap diagnosis bound.
+      const warnings = Array.from({ length: 257 }, (_, index) => ({
+        source: "System", kind: "provider" as const, eventRecordId: index + 1, reason: "provider message unavailable",
+      }));
+      const denied = { source: "Security", kind: "accessDenied" as const, unreadChannel: "Security", reason: "Access denied" };
+      useEvtxStore.setState({
+        sourceMode: "live",
+        coverageDetails: mode === "provider overflow with denial" ? [...warnings, denied] : warnings,
+        coverageGaps: warnings.map(formatCoverageGap),
+      });
+    } else if (mode === "tailStop" || mode === "tailPollingFallback") {
+      const reason = mode === "tailStop"
+        ? "live tail stop failed (session unavailable)"
+        : "using polling after subscription was unsupported";
+      useEvtxStore.setState({ sourceMode: "live", tailCoverageGaps: [{ source: "System", kind: mode, reason }] });
+    } else if (mode === "empty source") {
+      useEvtxStore.setState({
+        sourceMode: "live", coverageDetails: [{ source: "Security", kind: "empty", reason: "no records" }],
+      });
+    }
+    const items = placed.map(({ id, timestampEpoch, activityId }, inputOrdinal) => {
+      const item = eventItem(id, timestampEpoch);
+      if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
+      return { ...item, origin: { ...item.origin, inputOrdinal, activityId } };
+    });
+    const edges = linked ? [synthetic("pair", rid(1), rid(2))] : [];
+    const scope = { visibleCount: submitted.length, loadedCount: records.length, textLogCount: 0 };
+    const unread = { ...CLEAR_GAPS, previewCut: true, sourceLoadFailed: true } as const;
+    const gaps = mode === "unread coverage metadata" ? unread : CLEAR_GAPS;
+    const unplacedList = { items: [], total: Number(mode === "unplaced") };
+    const data = { ...makeData({ items, edges, scope, gaps, unplacedList,
+      unplaced: { unplacedListComplete: unplacedList.total === 0 } }), inputRecords: submitted };
+    const status = { sessionId: "session", revision: 1, totalItems: 2, eventItems: 2, logItems: 0,
+      totalUnplaced: unplacedList.total };
+    vi.spyOn(deps, "queryWindow").mockImplementation(async (_, startMs, endMs) => ({
+      ...status, startMs, endMs, offset: 0, windowItems: 2, windowItemsBeforeCenter: 0,
+      items, omittedItems: 0, serializedBytes: 1024, nextOffset: null,
+    }));
+    render(<EvtxCorrelationProvider value={data}>
+      <EvtxCorrelationDock status={status} submitted={submitted} />
+    </EvtxCorrelationProvider>);
+    await settle();
+    const panel = within(dock());
+    expect(panel.getByRole("button", { name: /message 1, Selected$/ })).toBeVisible();
+    expect(panel.queryByRole("button", { name: "Retry window" })).toBeNull();
+    expect(dock()).not.toHaveTextContent(/could not read|incomplete window/i);
+    if (linked) expect(panel.getByText("Exact")).toBeVisible();
+    else expect(panel.queryByRole("button", open)).toBeNull();
+    const narrowed = scopeDisclosure({ visibleCount: 2, loadedCount: 9, textLogCount: 0 });
+    const missing = coverageGapNotice(unread);
+    if (!narrowed || !missing) throw new Error("Expected coverage notices for the fixture");
+    for (const [shown, text] of [
+      [filtered, narrowed.strengthNote],
+      [mode === "unread coverage metadata", missing],
+      [mode === "partial manifest" || mode === "provider overflow with denial", unreadSourcesNote],
+      [mode === "unplaced", notPlacedLabel(describeUnplaced({ items: [], total: 1 }))],
+    ] as const) {
+      if (shown) expect(panel.getByText(text, { exact: false })).toBeVisible();
+      else expect(dock()).not.toHaveTextContent(text);
+    }
+  },
+);
 
 it("withholds chain actions and keys when the window disagrees with the session total", async () => {
   const { query } = show(false, "wrong total");

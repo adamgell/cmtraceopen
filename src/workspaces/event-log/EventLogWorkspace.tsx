@@ -35,6 +35,7 @@ import { UnifiedTimelineView } from "./UnifiedTimelineView";
 import { EvtxInsightsRail } from "./EvtxInsightsRail";
 import { railChainsFor } from "./EvtxRailChains";
 import { DetailLinkDemand } from "./EvtxDetailContext";
+import { submittedEventTime } from "./evtx-detail-context-model";
 import { EvtxViewBar } from "./EvtxViewBar";
 import { eventLogReportScope } from "./evtx-export";
 import { EvtxViewStrip } from "./EvtxViewStrip";
@@ -62,7 +63,6 @@ import {
 import { filesWindowAnchor } from "./evtx-comparison";
 import {
   countHiddenForWantOfTimestamp,
-  hasUsableTimestamp,
   selectVisibleRecords,
   type VisibleRecordsInput,
 } from "./evtx-filter";
@@ -556,7 +556,7 @@ export function EventLogWorkspace() {
   }), [linkAnalysis, requestDetailLinks]);
   const needItems = activeView === "correlation" || showTableLinks || visibleRailTab === "chains" ||
     (visibleRailTab === "details" && detailStatus === linkAnalysis?.status) ||
-    (dockRecord !== null && hasUsableTimestamp(dockRecord));
+    (dockRecord !== null && submittedEventTime(dockRecord) !== null);
   const needsCorrelation = needItems || (visibleRailTab === "insights" && linkAnalysis !== null &&
     linkAnalysis.status.totalEdges > 0);
   const linkScope = useMemo(() => {

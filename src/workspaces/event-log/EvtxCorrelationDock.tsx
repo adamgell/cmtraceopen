@@ -7,7 +7,8 @@ import { bundleOfSource } from "./evtx-collector-bundle";
 import { useUiStore } from "../../stores/ui-store";
 import { EvtxCorrelationLanes, correlationSizes } from "./EvtxCorrelationLanes";
 import { chainKeyEvidence } from "./evtx-correlation-chains";
-import { edgeInputNotice, keyKindLabel, unresolvedNotice, whyStatement } from "./evtx-correlation-copy";
+import { coverageGapNotice, edgeInputNotice, keyKindLabel, scopeDisclosure, unresolvedNotice, whyStatement } from "./evtx-correlation-copy";
+import { describeUnplaced, notPlacedLabel } from "./evtx-unplaced";
 import { activeDockChain, buildDockPlot, dockEdgesComplete } from "./evtx-correlation-dock-model";
 import { recordOrdinal, sessionKeyOf } from "./evtx-correlation-load";
 import { isUniqueArchiveTarget, selectRecordAndShowDetails, showArchiveRecord } from "./evtx-select-record";
@@ -17,6 +18,7 @@ import { bindWindowSelection, submittedEventTime } from "./evtx-detail-context-m
 import { useWindowLinks } from "./EvtxDetailContext";
 import { findRecordById, recordDetailsLabel } from "./evtx-insights-data";
 import { EVTX_DOCK_WINDOW_OPTIONS_MS, evtxPanelToggleId, evtxViewTabId, useEvtxLayoutStore } from "./evtx-layout-store";
+import { hasUnreadSources } from "./evtx-coverage";
 import { useEvtxStore } from "./evtx-store";
 import { formatClock, formatEventTime, timeZoneLabel } from "./evtx-time";
 import { useRailTextColors } from "./evtx-rail-text";
@@ -76,6 +78,14 @@ export default function EvtxCorrelationDock({
   const setCollapsed = useEvtxLayoutStore((s) => s.setDockCollapsed);
   const active = useMemo(() => visible && !collapsed && status !== null && centerMs !== null &&
     selection !== null && submitted.includes(selection), [visible, collapsed, status, centerMs, selection, submitted]);
+  const details = useEvtxStore((s) => s.coverageDetails);
+  const manifest = useEvtxStore((s) => s.sourceManifest?.coverage);
+  const messages = useEvtxStore((s) => s.coverageGaps);
+  const tail = useEvtxStore((s) => s.tailCoverageGaps);
+  const unreadSources = useMemo(
+    () => active && hasUnreadSources(details, manifest ?? [], messages, tail),
+    [active, details, manifest, messages, tail],
+  );
   const read = useEvtxCorrelationWindow({ status, centerMs, halfWidthMs, active, expectedTotalItems: status?.totalItems });
   const key = sessionKeyOf(status);
   const window = active && !read.reading && read.window?.sessionKey === key &&
@@ -95,9 +105,19 @@ export default function EvtxCorrelationDock({
     },
     disputedOrdinals, observedProcessIds,
   ), [window, key, loaded, submitted, selection, submittedEntries, disputedOrdinals, observedProcessIds]);
-  const edgeNotice = window && !data.updating && data.builtFor === key && data.inputRecords === submitted &&
-    data.model && !dockEdgesComplete(data)
-    ? edgeInputNotice(data.model) ?? "Correlation evidence is incomplete." : null;
+  const analysisNotice = useMemo(() => {
+    if (!window || data.updating || data.builtFor !== key || data.inputRecords !== submitted || !data.model) return null;
+    const scope = scopeDisclosure(data.scope);
+    // The dock needs the analysis count only, so skip building preview rows.
+    const unplaced = describeUnplaced(data.unplacedList, 0);
+    return [
+      dockEdgesComplete(data) ? null : edgeInputNotice(data.model) ?? "Correlation evidence is incomplete.",
+      coverageGapNotice(data.gaps),
+      scope?.strengthNote,
+      scope?.textLogNote,
+      unplaced.present ? `${notPlacedLabel(unplaced)} in this analysis.` : null,
+    ].filter(Boolean).join(" ");
+  }, [window, data, key, submitted]);
   const { conflicts } = useWindowLinks(binding, window, loaded, submitted, disputedOrdinals, observedProcessIds);
   const plot = useMemo(() => buildDockPlot(binding, data, conflicts), [binding, data, conflicts]);
   const chain = useMemo(() => activeDockChain(binding, data, conflicts), [binding, data, conflicts]);
@@ -235,7 +255,10 @@ export default function EvtxCorrelationDock({
         {!collapsed && (
           <>
             {notice && <div role="status">{notice}</div>}
-            {edgeNotice && <div role="status">{edgeNotice}</div>}
+            {analysisNotice && <div role="status">{analysisNotice}</div>}
+            {window && unreadSources && (
+              <div role="status">Some sources were not fully read, so entries may be missing from this window.</div>
+            )}
             {window?.stoppedBy === "error" && (
               <Button size="small" ref={(node) => bindAction(retryButton, node)} onClick={read.retry}>
                 Retry window
