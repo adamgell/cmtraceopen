@@ -245,10 +245,11 @@ pub struct UpdateKey {
 /// this, `{a-…}` and `a-…` were two different updates and a service report
 /// joined to neither.
 fn same_update_id(left: &str, right: &str) -> bool {
-    fn canonical(value: &str) -> &str {
-        value.trim().trim_start_matches('{').trim_end_matches('}')
-    }
-    canonical(left).eq_ignore_ascii_case(canonical(right))
+    use super::sources::nonzero_guid_body;
+
+    nonzero_guid_body(left)
+        .zip(nonzero_guid_body(right))
+        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
 }
 
 impl UpdateKey {
@@ -288,8 +289,12 @@ impl UpdateKey {
     /// is a separate transaction: a superseded revision failing says nothing
     /// about the revision that later installed.
     fn revision_agrees(&self, other: &Self) -> bool {
+        use super::sources::parse_revision;
+
         match (&self.revision, &other.revision) {
-            (Some(left), Some(right)) => left == right,
+            (Some(left), Some(right)) => parse_revision(left)
+                .zip(parse_revision(right))
+                .is_some_and(|(a, b)| a == b),
             _ => true,
         }
     }

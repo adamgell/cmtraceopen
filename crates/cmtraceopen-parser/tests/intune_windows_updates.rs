@@ -3623,6 +3623,32 @@ fn duplicate_update_guids_must_agree_before_attributing_installation() {
 }
 
 #[test]
+fn rotated_reporting_events_corroborate_install_failure_without_servicing_stack_evidence() {
+    let scenario = "rotation-multiline-supplemental-log";
+    let mut manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    manifest["artifacts"].as_array_mut().unwrap().retain(|row| {
+        row["payloadKind"] != "supplementalLog" || row["supplementalKind"] == "reportingEvents"
+    });
+    let snapshot = analyze_fixture(&build_bundle(scenario, &manifest));
+    assert_eq!(snapshot.update_chain.state, UpdateChainState::InstallFailed);
+    let finding = snapshot
+        .findings
+        .iter()
+        .find(|f| f.finding_id.contains("/install-failed/"))
+        .expect("the client installation failure remains actionable");
+    assert_eq!(
+        cited_evidence(&snapshot, &finding.finding_id),
+        [
+            "reporting-events-archive#2",
+            "reporting-events-current#2",
+            "wu-20",
+            "wu-43",
+        ]
+    );
+    assert!(!finding.summary.to_ascii_lowercase().contains("servicing"));
+}
+
+#[test]
 fn servicing_lines_must_agree_on_one_article_before_corroborating_an_install() {
     let scenario = "install-failure-with-servicing-corroboration";
     let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
@@ -5263,6 +5289,62 @@ fn a_complete_service_report_selects_only_its_exact_client_revision() {
         }
         bundle.events.reverse();
         bundle.service_reports.reverse();
+    }
+}
+
+fn assert_stale_report_join(
+    guid: Option<&str>,
+    kb: Option<&str>,
+    revision: Option<&str>,
+    joined: bool,
+) {
+    use cmtraceopen_parser::intune::device::windows::updates::ServiceReportedState;
+
+    let scenario = "local-success-stale-service-report";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut bundle = build_bundle(scenario, &manifest);
+    let report = &mut bundle.service_reports[0];
+    report.key.update_id = guid.map(str::to_owned);
+    report.key.kb_article = kb.map(str::to_owned);
+    report.key.revision = revision.map(str::to_owned);
+    let evidence = report.context.evidence_ref.clone();
+    let snapshot = analyze_fixture(&bundle);
+    let [tx] = snapshot.update_chain.transactions.as_slice() else {
+        panic!("expected one local update");
+    };
+    assert_eq!(tx.state, UpdateTransactionState::Installed);
+    assert_eq!(tx.key.kb_article.as_deref(), Some("KB5000006"));
+    assert_eq!(tx.key.revision.as_deref(), Some("1"));
+    assert_eq!(
+        tx.service_state,
+        joined.then_some(ServiceReportedState::Pending)
+    );
+    assert_eq!(tx.service_evidence.contains(&evidence), joined);
+    let id = format!(
+        "{UPDATE_FINDING_PREFIX}/reporting-mismatch/{}",
+        tx.key.label()
+    );
+    assert_eq!(snapshot.findings.iter().any(|f| f.finding_id == id), joined);
+    if !joined {
+        assert!(snapshot.update_chain.evidence.contains(&evidence));
+    }
+}
+
+#[test]
+fn an_unclosed_service_report_guid_cannot_identify_an_update() {
+    for (guid, joined) in [
+        ("AAAAAAAA-0000-0000-0000-000000000006", true),
+        ("{aaaaaaaa-0000-0000-0000-000000000006}", true),
+        ("{aaaaaaaa-0000-0000-0000-000000000006", false),
+    ] {
+        assert_stale_report_join(Some(guid), None, None, joined);
+    }
+}
+
+#[test]
+fn a_kb_service_report_matches_the_numeric_client_revision() {
+    for (revision, joined) in [("1", true), ("2", false), ("001", true)] {
+        assert_stale_report_join(None, Some("KB5000006"), Some(revision), joined);
     }
 }
 

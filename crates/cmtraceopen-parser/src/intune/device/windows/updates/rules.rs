@@ -589,7 +589,7 @@ fn push_install_failure(snapshot: &UpdateSnapshot, findings: &mut Vec<IntuneFind
                 transaction.key.label(),
                 error_text(transaction.error.as_ref()),
                 if corroborated {
-                    " Servicing-stack evidence naming the same update is cited alongside the update client record."
+                    " The cited supplemental evidence also names this update."
                 } else {
                     ""
                 }

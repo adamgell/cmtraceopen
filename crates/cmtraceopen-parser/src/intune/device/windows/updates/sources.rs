@@ -448,12 +448,12 @@ pub(super) fn checked_error_hex(code: &IntuneErrorCode) -> Option<&str> {
 /// `KB123.alpha` reads as a version that does not exist. Leading zeros are folded
 /// for the same reason `normalize_guid` folds casing -- one revision written two
 /// ways is one identity.
+pub(super) fn parse_revision(value: &str) -> Option<u32> {
+    value.trim().parse().ok()
+}
+
 fn normalize_revision(value: &str) -> Option<String> {
-    value
-        .trim()
-        .parse::<u32>()
-        .ok()
-        .map(|number| number.to_string())
+    parse_revision(value).map(|number| number.to_string())
 }
 
 // A malformed single field can leave a weaker key. Conflicting copies
