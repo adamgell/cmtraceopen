@@ -75,7 +75,7 @@ import { describeUnplaced, notPlacedCaption, notPlacedLabel, type UnplacedView }
 import { useRailTextColors } from "./evtx-rail-text";
 import { selectRecordAndShowDetails } from "./evtx-select-record";
 import { useEvtxStore } from "./evtx-store";
-import { formatEventTime, timeZoneLabel } from "./evtx-time";
+import { formatEventTime, submittedEventTime, timeZoneLabel } from "./evtx-time";
 import { useEvtxVisualTokens, type EvtxVisualTokens } from "./evtx-visual-tokens";
 import { useThrottledValue } from "./evtx-throttle";
 import { timelineOriginId, type TimelineItem } from "./unified-timeline";
@@ -991,7 +991,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
       }
       const index = loadedOriginIndex(data.inputRecords);
       const record = soleRecordForOrigin(origin, index);
-      if (record !== null && record.timestampEpoch === marker.timestampMs) {
+      if (record !== null && submittedEventTime(record) === marker.timestampMs) {
         setActionMessage(null);
         selectRecordAndShowDetails(record.id);
         return;
