@@ -598,16 +598,25 @@ describe("EvtxInsightsRail", () => {
         }, true, { missing: false, filtered: false }, null);
         useEvtxStore.setState({ records, selectedRecordId: target.id });
         useEvtxLayoutStore.setState({ railTab: "chains" });
-        render(<EvtxInsightsRail summary={null} records={records} chains={chains} />);
-        const card = within(screen.getByRole("tabpanel", { name: /^Chains/ })).getByRole("article");
-        expect(within(card).getByRole("listitem")).toHaveTextContent(placed.message);
+        const { rerender } = render(<EvtxInsightsRail summary={null} records={records} chains={chains} />);
+        const card = () => within(screen.getByRole("tabpanel", { name: /^Chains/ })).getByRole("article");
+        expect(within(card()).getByRole("listitem")).toHaveTextContent(placed.message);
         if (mode === "verified") {
-          expect(card).toHaveAttribute("aria-current", "true");
-          expect(card).toHaveAccessibleName(/, contains the selected entry$/);
-        } else {
-          expect(card).not.toHaveAttribute("aria-current");
-          expect(card).not.toHaveAccessibleName(/contains the selected entry/);
+          expect(card()).toHaveAttribute("aria-current", "true");
+          expect(card()).toHaveAccessibleName(/, contains the selected entry$/);
+          const disputedOrdinals = new Set([inputOrdinal!]);
+          const rail = (input: readonly EvtxRecord[]) => (
+            <EvtxInsightsRail summary={null} records={input} chains={chains} disputedOrdinals={disputedOrdinals} />
+          );
+          // The same ordinal belongs to a different record in the reordered input.
+          rerender(rail([...records].reverse()));
+          expect(card()).toHaveAttribute("aria-current", "true");
+          expect(card()).toHaveAccessibleName(/, contains the selected entry$/);
+          rerender(rail(records));
+          expect(within(card()).getByRole("listitem")).toHaveTextContent(placed.message);
         }
+        expect(card()).not.toHaveAttribute("aria-current");
+        expect(card()).not.toHaveAccessibleName(/contains the selected entry/);
       },
     );
 

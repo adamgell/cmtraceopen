@@ -399,7 +399,7 @@ export function EvtxInsightsRail({
           <EvtxRailChains
             chains={chains}
             selectedRecord={selectedRecord ?? null}
-            disputedOrdinals={shownDisputes}
+            disputedOrdinals={data?.inputRecords === records ? disputedOrdinals : undefined}
             canReviewUnplaced={!updating && !error && !data?.updating && !reviewBlocked}
           />
         </div>
