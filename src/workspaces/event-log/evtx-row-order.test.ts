@@ -52,6 +52,17 @@ it.each([
   expect(ids(renderedRecords(sorted, [], new Set(), "utc"))).toEqual(expected);
 });
 
+it("orders offsetless Windows fractions with matching epochs and keeps equivalent UTC ties stable", () => {
+  const epoch = Date.UTC(2026, 7, 9, 12, 0, 0, 123);
+  const rows = [
+    "2026-08-09T12:00:00.1234567",
+    "2026-08-09T12:00:00.1234566",
+    "2026-08-09T12:00:00.1234567Z",
+  ].map((timestamp, id) => ({ ...record(id, "P", epoch), timestamp }));
+  expect.soft(ids(sortRecords(rows, "time", "asc"))).toEqual([1, 0, 2]);
+  expect.soft(ids(sortRecords(rows, "time", "desc"))).toEqual([0, 2, 1]);
+});
+
 it("orders recovered eighth and ninth fractional digits and preserves equal instants in both directions", () => {
   const rows = [
     "2026-10-06T10:20:00.123000090Z",

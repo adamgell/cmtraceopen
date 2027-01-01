@@ -103,7 +103,12 @@ function extraPrecision(isoTimestamp: string | undefined, epochMs: number | null
   if (!isoTimestamp) return "";
   const match = /\.(\d+)/.exec(isoTimestamp);
   if (!match || match[1].length <= 3) return "";
-  if (epochMs !== null && parsedEventTime(isoTimestamp) !== epochMs) return "";
+  if (epochMs !== null) {
+    const text = trimUnicodeWhitespace(isoTimestamp);
+    // Native Windows events can supply an offsetless T-separated UTC stamp alongside the epoch.
+    const stamp = text[10] === "T" && text.endsWith(match[0]) ? text + "Z" : text;
+    if (parsedEventTime(stamp) !== epochMs) return "";
+  }
   return match[1].slice(3);
 }
 

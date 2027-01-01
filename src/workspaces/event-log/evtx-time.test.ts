@@ -15,6 +15,7 @@ import {
   formatTimeRange,
   TIME_RANGE_SEPARATOR,
   offsetLabel,
+  submittedEventTime,
   tellRangeEndsApart,
   timeRangeNeedsYear,
   timeZoneLabel,
@@ -47,6 +48,17 @@ describe("formatEventTime", () => {
     expect(formatEventTime(EPOCH, "utc", "2026-02-10T16:36:04.390987Z")).toBe(
       "2026-02-10 16:36:04.390987"
     );
+  });
+
+  it("keeps offsetless Windows precision only with a matching UTC epoch", () => {
+    const epoch = Date.UTC(2026, 7, 9, 12, 0, 0, 123);
+    const timestamp = "2026-08-09T12:00:00.1234567";
+    expect(submittedEventTime({ timestampEpoch: null, timestamp })).toBeNull();
+    expect(formatEventTime(epoch + 1, "utc", timestamp)).toBe("2026-08-09 12:00:00.124");
+    for (const raw of [timestamp + "+00:0", timestamp.replace("T", " "), timestamp + "-00:00"]) {
+      expect(formatEventTime(epoch, "utc", raw)).toBe("2026-08-09 12:00:00.123");
+    }
+    expect(formatEventTime(epoch, "utc", timestamp)).toBe("2026-08-09 12:00:00.1234567");
   });
 
   it("invents no precision the source did not have", () => {
