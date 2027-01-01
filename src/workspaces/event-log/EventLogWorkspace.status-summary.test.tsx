@@ -1342,7 +1342,9 @@ describe("EventLogWorkspace status summary", () => {
       if (continuation) {
         expect(query.mock.calls.map(([, start, end]) => (end - start) / 2)).toEqual([5_000, 30_000]);
         expect(continuation).toHaveBeenCalledWith(sessionId, 1, 3);
-        expect(screen.getByText(/Partial context. The read failed/)).toBeVisible();
+        const context = within(screen.getByRole("region", { name: "Context ±5 min" }));
+        expect(context.getByText("Read all entries within ±5 s. Wider read failed.")).toBeVisible();
+        expect(context.queryByText(/closer entries may be missing|the read failed/i)).toBeNull();
       }
       check(shift ? null : 2);
       probing = false;
@@ -2755,6 +2757,76 @@ describe("EventLogWorkspace status summary", () => {
         expect(correlation().analysis).toBe(published);
         expect(build).toHaveBeenCalledTimes(1);
       }
+    });
+
+    it.each(["none", "archive", "source", "time"] as const)("discloses text exclusions in Details without links (%s)", async (mode) => {
+      const hidden = mode === "archive";
+      const { DEFAULT_CORRELATION_WINDOW_DEPS } = await import("./evtx-correlation-window");
+      const selected = recordFor(1);
+      const archived = { ...archivedTextLog("bundle.zip::Agent.log"), timestampEpoch: selected.timestampEpoch,
+        timestamp: new Date(selected.timestampEpoch).toISOString() };
+      loadFiles(hidden ? [selected, archived] : [selected]);
+      if (hidden) expect(useEvtxStore.getState().setRecordScope({
+        kind: "finding", title: "Matching event", records: new Set([selected]),
+        counts: { notLoaded: 0, noUsableIdentity: 0, ambiguous: 0, bounded: false },
+      })).toBe(true);
+      if (mode === "source" || mode === "time") {
+        const endMs = selected.timestampEpoch + 301_000;
+        useLogStore.setState({ entries: [{ ...logEntry(8, "Agent.log"),
+          timestamp: mode === "time" ? endMs : selected.timestampEpoch }] });
+        if (mode === "source") useEvtxStore.setState({ filterSearch: "source:System OR source:Live" });
+        else useEvtxStore.getState().setTimeRange({ startMs: selected.timestampEpoch - 301_000, endMs });
+      }
+      if (mode !== "time") expect(useEvtxStore.getState().timeRange).toBeNull();
+      useEvtxStore.setState({ selectedRecordId: selected.id });
+      useEvtxLayoutStore.getState().setPanel("dock", false);
+      useEvtxLayoutStore.getState().setRailTab("details");
+      const item = eventItem(selected.eventRecordId, selected.timestampEpoch);
+      if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
+      item.origin.inputOrdinal = 0;
+      const items = [item];
+      const result = sessionResult("00000000-0000-4000-8000-000000000843", 1);
+      const status = { ...result.status, totalItems: 1, eventItems: 1, totalEdges: 0 };
+      const build = vi.mocked(buildEventLogAnalysisSession).mockClear().mockResolvedValueOnce({
+        ...result, status, initialPage: { ...status, items, edgesPreview: [], offset: 0, nextOffset: null,
+          serializedBytes: 1_024, unplacedPreview: [], coverageGapsPreview: [], coverageGapSources: { sources: [], totalSources: 0 } },
+      });
+      const query = vi.spyOn(DEFAULT_CORRELATION_WINDOW_DEPS, "queryWindow").mockImplementation(
+        async (sessionId, startMs, endMs) => ({ ...status, sessionId, startMs, endMs, items, offset: 0,
+          nextOffset: null, windowItems: 1, windowItemsBeforeCenter: 0, omittedItems: 0, serializedBytes: 1_024 }),
+      );
+      onTestFinished(() => { query.mockRestore(); });
+      const reads = [table.edges, table.sources, table.origins, table.timeline];
+      for (const read of reads) read.mockClear();
+      render(<EventLogWorkspace />);
+      const region = await screen.findByRole("region", { name: "Context ±5 min" });
+      expect(await within(region).findByRole("listitem", { current: true }, { timeout: 3_000 })).toHaveTextContent(selected.message);
+      const checkDetails = () => {
+        const details = within(screen.getByRole("region", { name: "Context ±5 min" }));
+        expect(details.getByRole("listitem", { current: true })).toHaveTextContent(selected.message);
+        expect(details.getAllByRole("listitem")).toHaveLength(1);
+        expect(details.queryByRole("img", { name: /link to selected event/i })).toBeNull();
+        expect(build).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ records: [selected], entries: [] }));
+        expect(query.mock.calls.map(([, , endMs]) => endMs - selected.timestampEpoch)).toEqual([
+          5_000, 30_000, 120_000, 300_000,
+        ]);
+        for (const read of reads) expect(read).not.toHaveBeenCalled();
+        for (const [reason, disclosure] of [
+          ["archive", "The current filters excluded archived text log entries."],
+          ["source", "The source filter excluded open text log entries."],
+          ["time", "Text log entries were limited to the active time range."],
+        ] as const) {
+          if (mode === reason) expect(details.queryByText(disclosure)).toBeVisible();
+          else expect(region).not.toHaveTextContent(disclosure);
+        }
+        expect(region).not.toHaveTextContent(/Links and strengths|Events outside the view|not known here|Exact link ambiguous|text logs are not scoped/i);
+      };
+      const columns = useEvtxStore.getState().columnConfig;
+      expect(columns.order).toContain("links");
+      checkDetails();
+      act(() => useEvtxStore.setState({ columnConfig: { ...columns, order: columns.order.filter(id => id !== "links") } }));
+      expect(screen.queryByRole("columnheader", { name: "Links" })).toBeNull();
+      checkDetails();
     });
 
     it.each([false, true])("discloses archived text excluded by a finding in Details, Correlation and Full copy (hidden: %s)", async (hidden) => {

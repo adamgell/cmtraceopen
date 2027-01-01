@@ -415,6 +415,11 @@ function citationAgrees(
   });
 }
 
+export function detailLinkEvidenceComplete(data: EvtxCorrelationData) {
+  return data.edges.complete && data.edges.error === null && data.model?.edgeInputComplete === true &&
+    data.scan.state === "complete" && data.unplaced.unplacedListComplete && !gapsClearCompleteness(data.gaps);
+}
+
 export function detailLinks(
   targets: ReturnType<typeof detailLinkTargets>,
   data: EvtxCorrelationData,
@@ -467,8 +472,7 @@ export function detailLinks(
   }
   if (selectedId === null || !selected) return links;
   const selectedClaims = checked.get(selectedId);
-  if (!selectedClaims || !data.edges.complete || data.edges.error !== null || !model?.edgeInputComplete ||
-    data.scan.state !== "complete" || !data.unplaced.unplacedListComplete || gapsClearCompleteness(gaps)) return links;
+  if (!selectedClaims || !model || !detailLinkEvidenceComplete(data)) return links;
   for (const pair of model.linkedPairs) {
     if (!pair.endpointObservations) continue;
     const id = pair.left === selectedId ? pair.right : pair.right === selectedId ? pair.left : null;

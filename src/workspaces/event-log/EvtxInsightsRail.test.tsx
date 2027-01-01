@@ -300,6 +300,54 @@ describe("EvtxInsightsRail", () => {
     expect(tab("Details")).toBeInTheDocument();
   });
 
+  it("distinguishes a context read and rebuilding analysis from unavailable or untimed Details", async () => {
+    const { DEFAULT_CORRELATION_WINDOW_DEPS } = await import("./evtx-correlation-window");
+    const timed = recordFor(1);
+    const untimed = { ...recordFor(2), timestamp: "", timestampEpoch: null };
+    const records = [timed, untimed];
+    const item = eventItem(1, timed.timestampEpoch);
+    if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
+    const items = [{ ...item, origin: { ...item.origin, inputOrdinal: 0 } }];
+    const status = { sessionId: "00000000-0000-4000-8000-000000000843", revision: 2, totalItems: 1 };
+    useEvtxStore.setState({ records, selectedRecordId: timed.id });
+    useEvtxLayoutStore.setState({ railTab: "details" });
+    const query = vi.spyOn(DEFAULT_CORRELATION_WINDOW_DEPS, "queryWindow").mockImplementation(
+      async (sessionId, startMs, endMs) => ({
+        ...status, sessionId, startMs, endMs, items, offset: 0, nextOffset: null,
+        windowItems: 1, windowItemsBeforeCenter: 0, omittedItems: 0, serializedBytes: 512,
+      }),
+    );
+    const context = () => screen.getByRole("region", { name: "Context ±5 min" });
+    vi.useFakeTimers();
+    try {
+      const { rerender } = render(<EvtxInsightsRail summary={SUMMARY} records={records} contextStatus={status} />);
+      expect(context()).toHaveTextContent("Reading context…");
+      expect.soft(context()).toHaveAttribute("aria-busy", "true");
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+      expect(within(context()).getByRole("listitem", { current: true })).toBeVisible();
+      expect(context()).not.toHaveAttribute("aria-busy", "true");
+      const reads = query.mock.calls.length;
+      rerender(<EvtxInsightsRail summary={null} records={records} pending contextStatus={status} />);
+      expect.soft(context()).toHaveAttribute("aria-busy", "true");
+      expect.soft(context()).toHaveTextContent("Updating event analysis…");
+      expect.soft(context()).not.toHaveTextContent(/unavailable|Reading context/i);
+      expect(within(context()).queryByRole("listitem")).toBeNull();
+      act(() => useEvtxStore.setState({ selectedRecordId: untimed.id }));
+      expect(context()).toHaveTextContent(/no usable timestamp/i);
+      expect(context()).not.toHaveAttribute("aria-busy", "true");
+      act(() => useEvtxStore.setState({ selectedRecordId: timed.id }));
+      rerender(<EvtxInsightsRail summary={null} records={records} />);
+      expect(context()).toHaveTextContent("Event analysis is currently unavailable.");
+      expect(context()).not.toHaveAttribute("aria-busy", "true");
+      expect(within(context()).queryByRole("listitem")).toBeNull();
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+      expect(query).toHaveBeenCalledTimes(reads);
+    } finally {
+      query.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
   it("follows a record selection made elsewhere: the Details tab opens", () => {
     render(<EvtxInsightsRail summary={SUMMARY} records={[RECORD]} />);
 

@@ -285,11 +285,12 @@ describe("EvtxDetailPane rail layout", () => {
     });
   });
 
-  it.each([false, true, "prefix"] as const)("reads the nearest 12 only for visible timed Details and marks the exact occurrence (ambiguous: %s)", async (ambiguous) => {
+  it.each([false, true, "prefix", "partial"] as const)("reads the nearest 12 only for visible timed Details and marks the exact occurrence (ambiguous: %s)", async (ambiguous) => {
     const { T0, eventItem, recordFor } = await import("./evtx-correlation-test-fixtures");
     const reader = await import("./evtx-correlation-window");
     const { DEFAULT_CORRELATION_WINDOW_DEPS, loadCorrelationWindow } = reader;
-    const prefix = ambiguous === "prefix";
+    const prefix = ambiguous === "prefix" || ambiguous === "partial";
+    const limit = ambiguous === "partial" ? 12 : 14;
     const offsets = [-5000, -2000, -1600, -1200, -800, -400, 0, 0, 400, 800, 1200, 1600, 5000];
     if (prefix) offsets.push(5000);
     const status = { sessionId: "00000000-0000-4000-8000-000000000968", revision: 2, totalItems: offsets.length + 1 };
@@ -319,12 +320,12 @@ describe("EvtxDetailPane rail layout", () => {
     useEvtxStore.setState({ records: loaded, selectedRecordId: 7 });
     useEvtxLayoutStore.getState().setPanel("insights", false);
     const bounded = prefix ? vi.spyOn(reader, "loadCorrelationWindow").mockImplementation(
-      input => loadCorrelationWindow({ ...input, limit: 14, maxCalls: 1 }),
+      input => loadCorrelationWindow({ ...input, limit, maxCalls: 1 }),
     ) : undefined;
     const query = vi.spyOn(DEFAULT_CORRELATION_WINDOW_DEPS, "queryWindow").mockResolvedValue({
-      ...status, startMs: T0 - 5_000, endMs: T0 + 5_000, items: items.slice(0, 14),
-      offset: 0, nextOffset: prefix ? 14 : null, windowItems: items.length, windowItemsBeforeCenter: 6,
-      omittedItems: prefix ? 1 : 0, serializedBytes: 4_096,
+      ...status, startMs: T0 - 5_000, endMs: T0 + 5_000, items: items.slice(0, limit),
+      offset: 0, nextOffset: prefix ? limit : null, windowItems: items.length, windowItemsBeforeCenter: 6,
+      omittedItems: items.length - limit, serializedBytes: 4_096,
     });
     vi.useFakeTimers();
     const settle = () => act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
@@ -350,6 +351,15 @@ describe("EvtxDetailPane rail layout", () => {
       const context = screen.getByRole("region", { name: "Context ±5 min" });
       const rows = within(context).getAllByRole("listitem");
       expect(rows).toHaveLength(12);
+      if (ambiguous === "partial") {
+        expect(within(context).getByText("Partial context. Closer entries may be missing.")).toBeVisible();
+        expect(context).not.toHaveTextContent(/nearest 12/i);
+        return;
+      }
+      if (!prefix) {
+        expect(within(context).getByText("Showing the nearest 12 entries.")).toBeVisible();
+        expect(context).not.toHaveTextContent(/12 of \d+|14 entries in this interval/i);
+      }
       const notice = "The selected record could not be identified in this window.";
       if (ambiguous) {
         expect(within(context).queryByRole("listitem", { current: true })).toBeNull();
@@ -417,6 +427,102 @@ describe("EvtxDetailPane rail layout", () => {
     }
   });
 
+  it.each([
+    "failed edges", "short edges", "scan limit", "complete pair", "no pair", "pending", "unrequested",
+    "failed lookup", "counts only", "scanning", "different revision", "replaced inputs",
+    "retained detail", "selected gap", "peer gap", "unrelated gap",
+  ] as const)("Details link evidence stays separate from complete nearby context (%s)", async mode => {
+    const { DetailLinkDemand } = await import("./EvtxDetailContext");
+    const { EvtxCorrelationProvider, UNAVAILABLE_CORRELATION } = await import("./useEvtxCorrelation");
+    const { CLEAR_GAPS, T0, eventItem, fixtureEdges, makeCounts, makeData, recordFor, rid } =
+      await import("./evtx-correlation-test-fixtures");
+    const { DEFAULT_CORRELATION_WINDOW_DEPS } = await import("./evtx-correlation-window");
+    const paired = mode !== "no pair" && mode !== "unrequested";
+    const records = [1, 2].map(n => ({ ...recordFor(n), activityId: paired ? "x" : `different-${n}` }));
+    const gapId = mode === "selected gap" ? rid(1) : mode === "peer gap" ? rid(2)
+      : mode === "unrelated gap" ? rid(3) : null;
+    if (mode === "unrelated gap") {
+      records.push({ ...recordFor(3), activityId: "other", timestampEpoch: T0 + 360_000 });
+    }
+    const items = records.map((record, inputOrdinal) => {
+      const item = eventItem(record.eventRecordId, record.timestampEpoch);
+      if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
+      return { ...item, origin: { ...item.origin, inputOrdinal, activityId: record.activityId } };
+    });
+    const status = { sessionId: "00000000-0000-4000-8000-000000000843", revision: 2, totalItems: records.length };
+    const key = `${status.sessionId}:${status.revision}`;
+    const scope = { visibleCount: records.length, loadedCount: records.length, textLogCount: 0, openLogsSourceClipped: true } as const;
+    const edges = paired ? fixtureEdges("exactPair") : [];
+    const short = mode === "failed edges" || mode === "short edges" ||
+      mode === "different revision" || mode === "replaced inputs" || mode === "scanning";
+    const limited = mode === "scan limit";
+    const demand = {
+      key, submitted: records, scope, preview: mode === "retained detail" ? items.slice(0, 1) : items,
+      observeWindow: vi.fn(), request: vi.fn(),
+      edgePreview: short || mode === "pending" ? undefined : edges,
+    };
+    const data = mode === "unrequested" ? UNAVAILABLE_CORRELATION
+      : mode === "pending" ? { ...UNAVAILABLE_CORRELATION, stage: "pending" as const }
+      : mode === "retained detail" ? {
+        ...makeData({
+          builtFor: `${status.sessionId}:1`, items, edges, updating: true, stage: "edgesOnly", error: "Lookup failed",
+          scope: { visibleCount: 2, loadedCount: 2, textLogCount: 0, textLogsTimeClipped: true },
+          counts: makeCounts({ builtFor: key, items: [], edges }),
+        }),
+        inputRecords: [...records], duplicateOriginIds: new Set<string>(),
+      }
+      : {
+        ...makeData({
+          builtFor: mode === "different revision" ? key + "-old" : key, scope, items, edges,
+          gaps: gapId ? { ...CLEAR_GAPS, originIds: new Set([gapId]) } : CLEAR_GAPS,
+          stage: mode === "failed lookup" || mode === "counts only" ? "edgesOnly" : mode === "scanning" ? "scanning" : "ready",
+          hasItems: mode !== "failed lookup" && mode !== "counts only" && mode !== "scanning",
+          totalEdges: edges.length + (short ? 1 : 0),
+          edgeState: { error: mode === "failed edges" ? "Edge page unavailable" : null },
+          scan: limited ? { state: "incomplete", stoppedBy: "budget" } : {},
+          unplaced: { scanComplete: !limited },
+        }),
+        inputRecords: mode === "replaced inputs" ? [...records] : records, duplicateOriginIds: new Set<string>(),
+        error: mode === "failed lookup" ? "Lookup failed" : null,
+      };
+    useEvtxStore.setState({ records, selectedRecordId: 1 });
+    const query = vi.spyOn(DEFAULT_CORRELATION_WINDOW_DEPS, "queryWindow").mockImplementation(
+      async (sessionId, startMs, endMs) => ({
+        ...status, sessionId, startMs, endMs, items: items.slice(0, 2), offset: 0, nextOffset: null,
+        windowItems: 2, windowItemsBeforeCenter: 0, omittedItems: 0, serializedBytes: 1_024,
+      }),
+    );
+    vi.useFakeTimers();
+    try {
+      render(<EvtxCorrelationProvider value={data}>
+        <DetailLinkDemand.Provider value={demand}>
+          <EvtxDetailPane visibleRecords={records} submittedRecords={records} contextStatus={status} />
+        </DetailLinkDemand.Provider>
+      </EvtxCorrelationProvider>);
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+      const region = screen.getByRole("region", { name: "Context ±5 min" });
+      const context = within(region);
+      expect(demand.request).toHaveBeenCalledWith(rid(1), new Set([rid(2)]));
+      expect(context.getAllByRole("listitem")).toHaveLength(2);
+      expect(context.getByRole("listitem", { current: true })).toHaveTextContent("message 1");
+      expect(context.getByText("message 2")).toBeVisible();
+      expect(context.getByText("The source filter excluded open text log entries.")).toBeVisible();
+      expect(region).not.toHaveTextContent(/partial context|closer entries may be missing|no links?|not linked|links and strengths/i);
+      expect(region).not.toHaveTextContent(/limited to the active time range/i);
+      if (mode === "complete pair" || mode === "unrelated gap") {
+        expect(context.getByRole("img", { name: "Exact link to selected event" })).toBeVisible();
+      } else expect(context.queryByRole("img", { name: /link to selected event/i })).toBeNull();
+      const warning = context.queryByText(/link information is incomplete/i);
+      if (limited || mode === "failed edges" || mode === "short edges" || mode === "failed lookup" ||
+        mode === "retained detail" || mode === "selected gap" || mode === "peer gap") {
+        expect(warning).toBeVisible();
+      } else expect(warning).toBeNull();
+    } finally {
+      query.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
   it.each([false, true])("opens the full correlation timeline from Details with Enter without linking nearby events (Not placed open: %s)", async (unplacedOpen) => {
     const { EvtxViewBar } = await import("./EvtxViewBar");
     const { useEvtxCorrelationStore } = await import("./evtx-correlation-store");
@@ -454,6 +560,7 @@ describe("EvtxDetailPane rail layout", () => {
       const context = within(screen.getByRole("region", { name: "Context ±5 min" }));
       const rows = context.getAllByRole("listitem");
       expect(rows).toHaveLength(2);
+      expect(context.queryByText(/nearest 12/i)).toBeNull();
       expect(context.getByRole("listitem", { current: true })).toBe(rows[0]);
       for (const row of rows) {
         expect(within(row).getAllByRole("img")).toEqual([within(row).getByRole("img", { name: "Windows event" })]);
@@ -521,10 +628,14 @@ describe("EvtxDetailPane rail layout", () => {
       const rows = context.getAllByRole("listitem");
       expect(continuation).toHaveBeenCalledTimes(failed ? 1 : 0);
       expect(rows).toHaveLength(3);
+      expect(context.queryByText(/nearest 12/i)).toBeNull();
       expect(context.getByText(failed
         ? "Partial context. The read failed and closer entries may be missing."
         : "Partial context. Closer entries may be missing.")).toBeVisible();
       expect(context.queryByRole("listitem", { current: true })).toBe(identified ? rows[1] : null);
+      expect(context.getByText(failed
+        ? "1 entry unread within ±5 s. Read failed."
+        : "1 entry unread within ±5 s. Request limit reached.")).toBeVisible();
       const notice = "The selected record could not be identified in this window.";
       if (identified) expect(context.queryByText(notice)).toBeNull();
       else expect(context.getByText(notice)).toBeVisible();
@@ -532,6 +643,47 @@ describe("EvtxDetailPane rail layout", () => {
       bounded.mockRestore();
       query.mockRestore();
       continuation.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([false, true])("reports the complete retained interval when widening stops (failed wider read: %s)", async failed => {
+    const { T0, eventItem, recordFor } = await import("./evtx-correlation-test-fixtures");
+    const { DEFAULT_CORRELATION_WINDOW_DEPS } = await import("./evtx-correlation-window");
+    const records = [0, 180_000].map((offset, ordinal) => ({
+      ...recordFor(ordinal + 1), timestampEpoch: T0 + offset,
+    }));
+    const item = eventItem(1, T0);
+    if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
+    const items = [{ ...item, origin: { ...item.origin, inputOrdinal: 0 } }];
+    const status = { sessionId: "00000000-0000-4000-8000-000000000843", revision: 2, totalItems: 2 };
+    useEvtxStore.setState({ records, selectedRecordId: 1 });
+    const query = vi.spyOn(DEFAULT_CORRELATION_WINDOW_DEPS, "queryWindow").mockImplementation(
+      async (sessionId, startMs, endMs) => {
+        if (failed && endMs > T0 + 5_000) throw new Error("Wider read unavailable");
+        return {
+          ...status, sessionId, startMs, endMs, items, offset: 0, nextOffset: null,
+          windowItems: 1, windowItemsBeforeCenter: 0, omittedItems: 0, serializedBytes: 8 * 1024 * 1024,
+        };
+      },
+    );
+    vi.useFakeTimers();
+    try {
+      render(<EvtxDetailPane visibleRecords={records} submittedRecords={records} contextStatus={status} />);
+      await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+      const widths = query.mock.calls.map(([, , endMs]) => endMs - T0);
+      if (failed) expect([...new Set(widths)]).toEqual([5_000, 30_000]);
+      else expect(widths).toEqual([5_000, 30_000, 120_000]);
+      const context = within(screen.getByRole("region", { name: "Context ±5 min" }));
+      expect(context.getAllByRole("listitem")).toHaveLength(1);
+      expect(context.getByRole("listitem", { current: true })).toBeVisible();
+      expect(context.queryByText(/closer entries may be missing|the read failed|could not read context/i)).toBeNull();
+      expect(context.getByText(failed
+        ? "Read all entries within ±5 s. Wider read failed."
+        : "Read all entries within ±2 min. Data limit reached.")).toBeVisible();
+      expect(context.queryByText(/1 entry unread/i)).toBeNull();
+    } finally {
+      query.mockRestore();
       vi.useRealTimers();
     }
   });

@@ -98,22 +98,32 @@ export interface ScopeDisclosure {
 export const SCOPE_NOT_KNOWN_NOTICE =
   "The events this model was built from are not known here, so events outside them may make an Exact link ambiguous.";
 
-/**
- * Report the scope of the snapshot that supplied the links. A time range can exclude
- * every text line while leaving all Windows events visible.
- */
-export function scopeDisclosure(input: ScopeDisclosureInput | null): ScopeDisclosure | null {
+function textExclusions(input: ScopeDisclosureInput | null) {
   const archived = input?.archivedTextScoped ? "The current filters excluded archived text log entries." : null;
   const clipped = [
     input?.openLogsSourceClipped && "The source filter excluded open text log entries.",
     input?.textLogsTimeClipped && "Text log entries were limited to the active time range.",
   ].filter(Boolean).join(" ") || null;
+  return { archived, clipped };
+}
+
+export function textExclusionDisclosure(input: ScopeDisclosureInput): ScopeDisclosure | null {
+  const { archived, clipped } = textExclusions(input);
+  if (archived) return { strengthNote: archived, textLogNote: clipped };
+  return clipped === null ? null : { strengthNote: clipped, textLogNote: null };
+}
+
+/**
+ * Report the scope of the snapshot that supplied the links. A time range can exclude
+ * every text line while leaving all Windows events visible.
+ */
+export function scopeDisclosure(input: ScopeDisclosureInput | null): ScopeDisclosure | null {
+  if (input && input.visibleCount !== null && input.visibleCount >= input.loadedCount) {
+    return textExclusionDisclosure(input);
+  }
+  const { archived, clipped } = textExclusions(input);
   if (input === null || input.visibleCount === null) {
     return { strengthNote: SCOPE_NOT_KNOWN_NOTICE, textLogNote: [archived, clipped].filter(Boolean).join(" ") || null };
-  }
-  if (input.visibleCount >= input.loadedCount) {
-    if (archived) return { strengthNote: archived, textLogNote: clipped };
-    return clipped === null ? null : { strengthNote: clipped, textLogNote: null };
   }
   const unscoped = input.textLogCount > 0 && !input.textLogsScoped
     ? archived ? "Open text logs are not scoped." : "Text logs are not scoped."
