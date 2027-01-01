@@ -13,11 +13,11 @@ import {
   countByLevel,
   countScopeReferences,
   EVTX_LEVELS,
-  hasUsableTimestamp,
   MISSING_EVENT_ID,
   type EvtxRecordScopeCounts,
   type EvtxRecordScopeKind,
 } from "./evtx-filter";
+import { submittedEventTime } from "./evtx-time";
 import type {
   DiagnosisEventEvidence,
   DiagnosisFinding,
@@ -105,36 +105,34 @@ export function buildSameIdSeries(
   if (!isWindowsEvent(selected) || selected.eventIdMissing) {
     return { occurrences: 0, bins: [], firstEpoch: null };
   }
-  const matches = window.filter(
-    (record) =>
-      isWindowsEvent(record) &&
-      !record.eventIdMissing &&
-      record.eventId === selected.eventId &&
-      record.provider === selected.provider,
-  );
-  const timed = matches.filter(hasUsableTimestamp);
-  if (timed.length === 0) {
-    return { occurrences: matches.length, bins: [], firstEpoch: null };
-  }
+  let occurrences = 0;
+  const timed: number[] = [];
   let start = Infinity;
   let end = -Infinity;
   for (const record of window) {
-    if (!isWindowsEvent(record) || !hasUsableTimestamp(record)) continue;
-    start = Math.min(start, record.timestampEpoch);
-    end = Math.max(end, record.timestampEpoch);
+    if (!isWindowsEvent(record)) continue;
+    const matches = !record.eventIdMissing && record.eventId === selected.eventId &&
+      record.provider === selected.provider;
+    if (matches) occurrences += 1;
+    const at = submittedEventTime(record);
+    if (at === null) continue;
+    start = Math.min(start, at);
+    end = Math.max(end, at);
+    if (matches) timed.push(at);
   }
+  if (timed.length === 0) return { occurrences, bins: [], firstEpoch: null };
   const span = end - start;
   const bins = new Array<number>(binCount).fill(0);
   let first = Infinity;
-  for (const record of timed) {
-    first = Math.min(first, record.timestampEpoch);
+  for (const at of timed) {
+    first = Math.min(first, at);
     const index =
       span <= 0
         ? 0
-        : Math.min(binCount - 1, Math.floor(((record.timestampEpoch - start) / span) * binCount));
+        : Math.min(binCount - 1, Math.floor(((at - start) / span) * binCount));
     bins[index] += 1;
   }
-  return { occurrences: matches.length, bins, firstEpoch: first };
+  return { occurrences, bins, firstEpoch: first };
 }
 
 /**

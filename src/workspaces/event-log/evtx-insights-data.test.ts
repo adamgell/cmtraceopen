@@ -106,6 +106,29 @@ describe("summarizeRecords level mix", () => {
 });
 
 describe("buildSameIdSeries", () => {
+  it("bins a recovered Windows UTC match and uses it as the first occurrence", () => {
+    const selected = record(1, { eventId: 0, timestampEpoch: null, timestamp: "1970-01-01T00:00:01Z" });
+    const rows = [
+      selected,
+      record(2, { eventId: 0, timestampEpoch: 5000, timestamp: "1970-01-01T00:00:00Z" }),
+      record(3, { eventId: 0, timestampEpoch: null, timestamp: "1970-01-01T00:00:03-00:00" }),
+      record(4, { eventId: 0, timestampEpoch: null, timestamp: "2026-02-30T00:00:00Z" }),
+      record(5, { eventId: 0, eventIdMissing: true, timestampEpoch: null, timestamp: "1970-01-01T00:00:02Z" }),
+    ];
+    expect(buildSameIdSeries(rows, selected, 2)).toEqual({ occurrences: 4, bins: [1, 1], firstEpoch: 1000 });
+  });
+
+  it("spans recovered Windows UTC times from other IDs without extending the range for archived text", () => {
+    const selected = record(1, { timestampEpoch: 5000 });
+    const rows = [
+      selected,
+      record(2, { eventId: 200, timestampEpoch: null, timestamp: "1970-01-01T00:00:01Z" }),
+      record(3, { eventId: 300, timestampEpoch: null, timestamp: "1970-01-01T00:00:09Z" }),
+      record(4, { originKind: "log", timestampEpoch: null, timestamp: "1970-01-01T01:00:00Z" }),
+    ];
+    expect(buildSameIdSeries(rows, selected, 4)).toEqual({ occurrences: 1, bins: [0, 0, 1, 0], firstEpoch: 5000 });
+  });
+
   it("bins only records with a usable timestamp and never counts the rest as bin 0", () => {
     const selected = record(1, { timestampEpoch: 1000 });
     const window = [

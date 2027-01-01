@@ -3261,6 +3261,23 @@ describe("selecting an entry's record from the plot", () => {
     expect(useEvtxLayoutStore.getState().railTab).toBe("details");
   });
 
+  it.each(["matching UTC", "off by 1 ms", "unknown offset"])("checks recovered Windows time when activating a positioned marker (%s)", mode => {
+    const first = { ...recordFor(1), id: 71 };
+    const second = recordFor(2);
+    const iso = new Date(first.timestampEpoch + Number(mode === "off by 1 ms")).toISOString();
+    const submitted = { ...first, timestampEpoch: null, timestamp: mode === "unknown offset" ? iso.replace("Z", "-00:00") : iso };
+    const records = [submitted, second];
+    seedStore(records);
+    useEvtxLayoutStore.setState({ railTab: "insights" });
+    show({ ...positionedPairData([first, second]), inputRecords: records });
+
+    fireEvent.click(requireFixture(document.querySelector(`[data-marker="${rid(1)}"]`)));
+    const matches = mode === "matching UTC";
+    expect.soft(useEvtxStore.getState().selectedRecordId).toBe(matches ? submitted.id : null);
+    expect(useEvtxLayoutStore.getState()).toMatchObject({ activeView: "correlation", railTab: matches ? "details" : "insights" });
+    if (!matches) expect(status()).toHaveTextContent("The original input record could not be verified");
+  });
+
   it.each([1_000, -2])("refuses a verified input position when the marker is one millisecond later (%i ms)", (timestampEpoch) => {
     const first = { ...recordFor(1), timestampEpoch };
     const second = { ...recordFor(2), timestampEpoch: 0 };
