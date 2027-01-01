@@ -43,6 +43,7 @@ import type {
 import type {
   EventLogAnalysisSessionStatus,
   EventLogAnalysisTimelinePage,
+  EventLogAnalysisTimelineWindow,
 } from "../../src/lib/commands";
 
 const COMPUTER = "CONTOSO-PC01";
@@ -317,10 +318,34 @@ export function buildParseResult(): EvtxParseResult {
   };
 }
 
-/**
- * Exactly what the capture feeds the engine, and what the spec expects the UI to send: the records
- * as appended, the diagnose coverage gaps, and the chunk and page sizes.
- */
+/** Select the same occurrences used by the dock, Details, and the initial viewport. */
+function timelineWindowRequests({ records }: EvtxParseResult) {
+  const dock = records.find(row =>
+    row.channel === CHANNELS.dm.name && row.eventId === 76 && row.eventRecordId === 91915,
+  );
+  const selected = records.find(row =>
+    row.channel === CHANNELS.dm.name && row.eventId === 404 && row.eventRecordId === 89131,
+  );
+  const newest = records[records.length - 1];
+  if (newest?.eventId !== 1098) throw new Error("Unexpected newest Event Logs selection");
+  const centers = [
+    { name: "dock", record: dock },
+    { name: "selectedContext", record: selected },
+    { name: "dockContext", record: dock },
+    { name: "viewportContext", record: newest },
+  ];
+  return centers.flatMap(({ name, record }) => {
+    const centerMs = record?.timestampEpoch;
+    if (centerMs == null || !Number.isSafeInteger(centerMs)) throw new Error(`Missing timed selection for ${name}`);
+    const widths = name === "dock" ? [75_000] : [5_000, 30_000, 120_000, 300_000];
+    return widths.map(halfWidthMs => ({
+      name: halfWidthMs === widths[widths.length - 1] ? name : `${name}-${halfWidthMs}`,
+      centerMs, halfWidthMs, startMs: centerMs - halfWidthMs, endMs: centerMs + halfWidthMs, limit: ENGINE_PAGE_SIZE,
+    }));
+  });
+}
+
+/** Canonical records, coverage gaps and session parameters. */
 export function engineInput(parseResult: EvtxParseResult) {
   return {
     records: parseResult.records,
@@ -360,7 +385,22 @@ export interface EngineReplies {
   append: EventLogAnalysisSessionStatus[];
   finalize: EventLogAnalysisSessionStatus;
   timelinePages: { offset: number; limit: number; page: EventLogAnalysisTimelinePage }[];
+  timelineWindows: (ReturnType<typeof timelineWindowRequests>[number] & { window: EventLogAnalysisTimelineWindow })[];
   diagnosis: DiagnosisSummary;
+}
+
+/** Check the recorded requests in order against their native session and bounds. */
+export function windowsMatch(requests: ReturnType<typeof timelineWindowRequests>, replies: EngineReplies) {
+  const answers = replies.timelineWindows;
+  return Array.isArray(answers) && answers.length === requests.length &&
+    requests.every((request, i) => {
+      const answer = answers[i];
+      const window = answer?.window;
+      const keys = Object.keys(request) as (keyof typeof request)[];
+      return keys.every(key => answer?.[key] === request[key]) &&
+        window?.sessionId === ENGINE_SESSION_ID && window.revision === replies.finalize?.revision &&
+        window.startMs === request.startMs && window.endMs === request.endMs;
+    });
 }
 
 /** Preserve append order, record identities and the unread Security source in every scope. */
@@ -396,9 +436,18 @@ export function captureInputs(parseResult: EvtxParseResult) {
     { name: "triage", records: triage },
   ].map(({ name, records }) => {
     const stem = `./event-log-engine${name === "full" ? "" : `-${name}`}`;
+    const scoped = { ...parseResult, records, totalRecords: records.length };
+    const inputSha256 = engineInputSha256(scoped);
+    const timelineWindows = name === "full" ? timelineWindowRequests(scoped) : [];
     return {
       name,
-      parseResult: { ...parseResult, records, totalRecords: records.length },
+      parseResult: scoped,
+      inputSha256,
+      timelineWindows,
+      windowFile: name === "full" ? {
+        path: fileURLToPath(new URL(`${stem}-windows.json`, import.meta.url)),
+        text: JSON.stringify({ inputSha256, timelineWindows }, null, 2) + "\n",
+      } : null,
       inputPath: fileURLToPath(new URL(`${stem}-input.json`, import.meta.url)),
       repliesPath: fileURLToPath(new URL(`${stem}-replies.json`, import.meta.url)),
     };
@@ -407,10 +456,10 @@ export function captureInputs(parseResult: EvtxParseResult) {
 
 export function loadEngineReplays(parseResult: EvtxParseResult) {
   const replays: Record<string, { records: EvtxRecord[]; replies: EngineReplies }> = {};
-  for (const { name, parseResult: scoped, repliesPath } of captureInputs(parseResult)) {
+  for (const { name, parseResult: scoped, repliesPath, inputSha256: hash, timelineWindows, windowFile } of captureInputs(parseResult)) {
     const replies = JSON.parse(readFileSync(repliesPath, "utf8")) as EngineReplies;
-    const hash = engineInputSha256(scoped);
-    if (replies.provenance.inputSha256 !== hash || replies.sessionId !== ENGINE_SESSION_ID) {
+    if (replies.provenance.inputSha256 !== hash || replies.sessionId !== ENGINE_SESSION_ID ||
+      (windowFile && readFileSync(windowFile.path, "utf8") !== windowFile.text) || !windowsMatch(timelineWindows, replies)) {
       throw new Error(`Stale ${name} engine replies. Regenerate the Event Logs fixtures.`);
     }
     if (replays[hash]) throw new Error(`Duplicate engine input for ${name}`);

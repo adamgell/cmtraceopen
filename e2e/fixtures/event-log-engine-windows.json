@@ -1,0 +1,109 @@
+{
+  "inputSha256": "da1e4812542fcd92895e8151f3cf130f8d5d7b396234afcdf9d1da5921182544",
+  "timelineWindows": [
+    {
+      "name": "dock",
+      "centerMs": 1791364318000,
+      "halfWidthMs": 75000,
+      "startMs": 1791364243000,
+      "endMs": 1791364393000,
+      "limit": 1000
+    },
+    {
+      "name": "selectedContext-5000",
+      "centerMs": 1791301403000,
+      "halfWidthMs": 5000,
+      "startMs": 1791301398000,
+      "endMs": 1791301408000,
+      "limit": 1000
+    },
+    {
+      "name": "selectedContext-30000",
+      "centerMs": 1791301403000,
+      "halfWidthMs": 30000,
+      "startMs": 1791301373000,
+      "endMs": 1791301433000,
+      "limit": 1000
+    },
+    {
+      "name": "selectedContext-120000",
+      "centerMs": 1791301403000,
+      "halfWidthMs": 120000,
+      "startMs": 1791301283000,
+      "endMs": 1791301523000,
+      "limit": 1000
+    },
+    {
+      "name": "selectedContext",
+      "centerMs": 1791301403000,
+      "halfWidthMs": 300000,
+      "startMs": 1791301103000,
+      "endMs": 1791301703000,
+      "limit": 1000
+    },
+    {
+      "name": "dockContext-5000",
+      "centerMs": 1791364318000,
+      "halfWidthMs": 5000,
+      "startMs": 1791364313000,
+      "endMs": 1791364323000,
+      "limit": 1000
+    },
+    {
+      "name": "dockContext-30000",
+      "centerMs": 1791364318000,
+      "halfWidthMs": 30000,
+      "startMs": 1791364288000,
+      "endMs": 1791364348000,
+      "limit": 1000
+    },
+    {
+      "name": "dockContext-120000",
+      "centerMs": 1791364318000,
+      "halfWidthMs": 120000,
+      "startMs": 1791364198000,
+      "endMs": 1791364438000,
+      "limit": 1000
+    },
+    {
+      "name": "dockContext",
+      "centerMs": 1791364318000,
+      "halfWidthMs": 300000,
+      "startMs": 1791364018000,
+      "endMs": 1791364618000,
+      "limit": 1000
+    },
+    {
+      "name": "viewportContext-5000",
+      "centerMs": 1791368399000,
+      "halfWidthMs": 5000,
+      "startMs": 1791368394000,
+      "endMs": 1791368404000,
+      "limit": 1000
+    },
+    {
+      "name": "viewportContext-30000",
+      "centerMs": 1791368399000,
+      "halfWidthMs": 30000,
+      "startMs": 1791368369000,
+      "endMs": 1791368429000,
+      "limit": 1000
+    },
+    {
+      "name": "viewportContext-120000",
+      "centerMs": 1791368399000,
+      "halfWidthMs": 120000,
+      "startMs": 1791368279000,
+      "endMs": 1791368519000,
+      "limit": 1000
+    },
+    {
+      "name": "viewportContext",
+      "centerMs": 1791368399000,
+      "halfWidthMs": 300000,
+      "startMs": 1791368099000,
+      "endMs": 1791368699000,
+      "limit": 1000
+    }
+  ]
+}

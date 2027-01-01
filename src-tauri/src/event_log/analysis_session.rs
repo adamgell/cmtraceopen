@@ -4425,8 +4425,11 @@ mod screenshot_replies {
     const REGENERATE: &str = "regenerate with `node e2e/fixtures/capture-event-log-replies.mjs`";
 
     /// Replays the UI's call sequence over `input`: create, append in chunks, finalize, every
-    /// timeline page, diagnose. Builds the session directly (no Tauri runtime).
-    fn engine_replies_for_input(input: &serde_json::Value) -> serde_json::Value {
+    /// timeline page, requested windows, diagnose. Builds the session directly (no Tauri runtime).
+    fn engine_replies_for_input(
+        input: &serde_json::Value,
+        mut windows: serde_json::Value,
+    ) -> serde_json::Value {
         let records: Vec<EvtxRecord> = serde_json::from_value(input["records"].clone()).unwrap();
         let gaps: Vec<EvtxCoverageGap> =
             serde_json::from_value(input["coverageGaps"].clone()).unwrap();
@@ -4459,6 +4462,13 @@ mod screenshot_replies {
                 None => break,
             }
         }
+        for request in windows.as_array_mut().expect("timeline window requests") {
+            let start_ms = request["startMs"].as_i64().unwrap();
+            let end_ms = request["endMs"].as_i64().unwrap();
+            let limit = u32::try_from(request["limit"].as_u64().unwrap()).unwrap();
+            let window = session.window(start_ms, end_ms, limit).unwrap();
+            request["window"] = serde_json::to_value(window).unwrap();
+        }
         let diagnosis = session
             .diagnosis_snapshot_for_coverage(&gaps)
             .unwrap()
@@ -4472,6 +4482,7 @@ mod screenshot_replies {
             "append": append,
             "finalize": finalize,
             "timelinePages": pages,
+            "timelineWindows": windows,
             "diagnosis": diagnosis,
         })
     }
@@ -4493,9 +4504,10 @@ mod screenshot_replies {
         };
         let input_text = std::fs::read_to_string(&input_path)
             .unwrap_or_else(|error| panic!("read {}: {error}", input_path.to_string_lossy()));
-        let input: serde_json::Value = serde_json::from_str(&input_text)
+        let mut envelope: serde_json::Value = serde_json::from_str(&input_text)
             .unwrap_or_else(|error| panic!("parse {}: {error}", input_path.to_string_lossy()));
-        let output = engine_replies_for_input(&input);
+        let windows = envelope["timelineWindows"].take();
+        let output = engine_replies_for_input(&envelope["input"], windows);
         std::fs::write(&output_path, serde_json::to_string(&output).unwrap())
             .unwrap_or_else(|error| panic!("write {}: {error}", output_path.to_string_lossy()));
     }
@@ -4563,7 +4575,18 @@ mod screenshot_replies {
              e2e/fixtures/{input_name}; {REGENERATE} (do not hand-edit the replies)"
         );
 
-        let actual = engine_replies_for_input(&input);
+        let windows = if input_name == "event-log-engine-input.json" {
+            let mut manifest = read_fixture("event-log-engine-windows.json");
+            assert_eq!(
+                manifest["inputSha256"].as_str(),
+                Some(input_sha256.as_str()),
+                "event-log-engine-windows.json does not match {input_name}; {REGENERATE}"
+            );
+            manifest["timelineWindows"].take()
+        } else {
+            serde_json::json!([])
+        };
+        let actual = engine_replies_for_input(&input, windows);
         let actual = actual.as_object().expect("engine replies are an object");
 
         let mut keys: Vec<&String> = committed.keys().chain(actual.keys()).collect();
