@@ -74,12 +74,12 @@ export function createEventTimeReader() {
 export function createEventTimeComparator(direction: "asc" | "desc", time = createEventTimeReader()) {
   let fractions: Map<EvtxRecord, number> | undefined;
 
-  function ticks(record: EvtxRecord) {
+  function subMillisecondNanos(record: EvtxRecord) {
     const cached = fractions?.get(record);
     if (cached !== undefined) return cached;
     // A tied row without an epoch already passed strict recovery in time().
     const digits = extraPrecision(record.timestamp, record.timestampEpoch);
-    const value = Number(digits.slice(0, 4).padEnd(4, "0"));
+    const value = Number(digits.slice(0, 6).padEnd(6, "0"));
     (fractions ??= new Map()).set(record, value);
     return value;
   }
@@ -87,7 +87,7 @@ export function createEventTimeComparator(direction: "asc" | "desc", time = crea
   return (a: EvtxRecord, b: EvtxRecord) => {
     const at = time(a);
     const bt = time(b);
-    const order = at !== bt || at === null ? compareEventTimes(at, bt) : ticks(a) - ticks(b);
+    const order = at !== bt || at === null ? compareEventTimes(at, bt) : subMillisecondNanos(a) - subMillisecondNanos(b);
     return direction === "asc" ? order : -order;
   };
 }

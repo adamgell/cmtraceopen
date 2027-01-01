@@ -473,6 +473,16 @@ describe("a lane's dots", () => {
     }
   });
 
+  it("selects the earliest recovered nanosecond at equal severity and keeps exact ties stable", () => {
+    const later = rec({ timestampEpoch: null, timestamp: "2026-10-06T10:20:00.123000090Z" });
+    const earlier = rec({ timestampEpoch: null, timestamp: "2026-10-06T10:20:00.123000010Z" });
+    const between = rec({ timestampEpoch: null, timestamp: "2026-10-06T10:20:00.123000019Z" });
+    const equal = rec({ timestampEpoch: null, timestamp: "2026-10-06T11:20:00.12300001+01:00" });
+    const lane = build([later, earlier, between, equal]).lanes[0];
+    expect.soft(lane.records).toEqual([earlier, equal, between, later]);
+    expect.soft(topEventInCell(lane, T0 + 123, T0 + 124)).toBe(earlier);
+  });
+
   it("ignores ticks from a contradictory instant and preserves equivalent offsets in arrival order", () => {
     const mismatch = rec({ timestamp: "1999-01-01T00:00:00.0000009Z" });
     const whole = rec({ timestamp: "2026-10-06T10:20:00.000Z" });

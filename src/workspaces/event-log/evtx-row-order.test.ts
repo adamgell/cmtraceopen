@@ -52,6 +52,17 @@ it.each([
   expect(ids(renderedRecords(sorted, [], new Set(), "utc"))).toEqual(expected);
 });
 
+it("orders recovered eighth and ninth fractional digits and preserves equal instants in both directions", () => {
+  const rows = [
+    "2026-10-06T10:20:00.123000090Z",
+    "2026-10-06T10:20:00.123000010Z",
+    "2026-10-06T10:20:00.123000019Z",
+    "2026-10-06T11:20:00.12300001+01:00",
+  ].map((timestamp, id) => ({ ...record(id, "P", 0), timestampEpoch: null, timestamp }));
+  expect.soft(ids(sortRecords(rows, "time", "asc"))).toEqual([1, 3, 2, 0]);
+  expect.soft(ids(sortRecords(rows, "time", "desc"))).toEqual([0, 2, 1, 3]);
+});
+
 describe("renderedRecords", () => {
   it("is the sorted order with no grouping", () => {
     const sorted = sortRecords(records, "time", "desc");
