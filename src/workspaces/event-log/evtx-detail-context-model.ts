@@ -594,7 +594,9 @@ export function bindWindowSelection(
   if (!index.has(selectedRecord) || ordinal < 0) return null;
   let unresolvedArchive: ReadonlySet<number> | undefined;
   const verifyArchive = (item: TimelineItem) => {
-    if (item.logInput?.kind !== "record" || !claimedArchiveRecord(item, submitted, disputedOrdinals)) return null;
+    if (item.logInput?.kind !== "record") return null;
+    const owner = claimedArchiveRecord(item, submitted, disputedOrdinals);
+    if (!owner || !index.has(owner)) return null;
     unresolvedArchive ??= unresolvedArchivePositions(submitted, window, index.has, disputedOrdinals);
     return unresolvedArchive.has(item.logInput.ordinal) ? null : item;
   };

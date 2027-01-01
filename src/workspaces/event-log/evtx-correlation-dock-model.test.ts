@@ -461,6 +461,29 @@ describe("active dock chain", () => {
     return { inputs, log, edges, event, read };
   }
 
+  it.each(["removed", "clone", "reordered"])("checks loaded ownership of a unique archive peer (%s)", mode => {
+    const { inputs, log, edges, event, read } = archivePeerFixture();
+    const [focus, archive] = inputs;
+    const neighbor = recordFor(3);
+    inputs.push(neighbor);
+    const base = read(1)?.window;
+    if (!focus || !archive || !base) throw new Error("Expected an archive peer window");
+    const nearby = positioned(3);
+    const items = [...base.items, nearby];
+    const window = { ...base, items, windowItems: items.length };
+    const loaded = mode === "removed" ? [neighbor, focus]
+      : [neighbor, focus, mode === "clone" ? { ...archive } : archive];
+    const binding = bindWindowSelection(window, window.sessionKey, loaded, inputs, focus, () => true);
+    if (!binding) throw new Error("Expected a bound event window");
+    const peer = log("record");
+    const data = links(peer, edges, inputs);
+    expect(binding.selected).toBe(event);
+    expect(data.model?.chains[0]?.strength).toBe("exact");
+    expect.soft(binding.verifiedMember(peer)).toBe(mode === "reordered");
+    expect.soft(activeDockChain(binding, data)).toBe(mode === "reordered" ? data.model?.chains[0] : null);
+    expect(buildDockPlot(binding, data)?.nearby.map(marker => marker.item)).toContain(nearby);
+  });
+
   it.each([false, true])("checks an offscreen archive member with one lookup claim (unclaimed twin: %s)", twin => {
     const { inputs, log, edges, event, read } = archivePeerFixture();
     const original = inputs[1];
