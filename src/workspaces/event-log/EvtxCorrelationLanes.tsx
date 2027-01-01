@@ -641,9 +641,9 @@ export function EvtxCorrelationLanes({
         borderRadius: "6px",
         padding: "6px 10px",
         backgroundColor: tokens.colorNeutralBackground1,
-        maxHeight: `${CORRELATION_PLOT_HEIGHT_PX}px`,
-        overflowY: "auto",
-        overflowX: "hidden",
+        maxHeight: compact ? undefined : `${CORRELATION_PLOT_HEIGHT_PX}px`,
+        overflowY: compact ? "visible" : "auto",
+        overflowX: compact ? "clip" : "hidden",
         boxSizing: "border-box",
       }}
     >

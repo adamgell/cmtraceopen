@@ -176,6 +176,19 @@ beforeEach(() => {
 afterEach(cleanup);
 
 describe("the lanes and markers", () => {
+  it.each([false, true])("keeps the plot scroll cap only in the main view (compact: %s)", compact => {
+    draw(exactPlot(), { compact });
+    const style = getComputedStyle(screen.getByRole("figure", { name: "Lane plot for test chain" }));
+    if (compact) {
+      expect.soft(["", "none"]).toContain(style.maxHeight);
+      expect(["", "visible"]).toContain(style.overflowY);
+      expect(["", "visible", "clip"]).toContain(style.overflowX);
+    } else {
+      expect(style.maxHeight).toBe("240px");
+      expect(style.overflowY).toBe("auto");
+    }
+  });
+
   it("names the figure and draws one lane per source with a marker per drawn entry", () => {
     const logs = [logItem("C:\\Logs\\AppEnforce.log", 3, T0 + 1_000)];
     const items = [...pair(), ...logs, eventItem(4, T0 + 2_000, "info", "Application")];

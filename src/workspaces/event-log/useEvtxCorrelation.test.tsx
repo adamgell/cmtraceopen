@@ -3331,7 +3331,7 @@ describe("a session that changes", () => {
     ["both absent", null, null, true],
     ["both agree", "k100", "k100", true],
   ] as const)("checks the untimed 101st pair through a clean edge retry (%s)", async (mode, submitted, preview, allowed) => {
-    const { withSelectedChain } = await import("./evtx-correlation-actions");
+    const { withSelectedChain } = await import("./evtx-correlation-selection");
     const cleanRecords = Array.from({ length: 202 }, (_, ordinal) => {
       const index = ordinal < 200 ? ordinal : 10_000 + ordinal - 200;
       return { ...recordFor(index + 1), computer: "HOST", eventId: 100 + index % 50,

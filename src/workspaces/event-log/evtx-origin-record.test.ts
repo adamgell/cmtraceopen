@@ -105,6 +105,23 @@ describe("archive timeline input positions", () => {
     });
   });
 
+  it("keeps the leading U+FEFF and stops before a split character in a positioned identity", () => {
+    const prefix = "\uFEFF" + "x".repeat(221);
+    const row = { ...original, computer: prefix + "😀" + "y".repeat(40) };
+    const index = buildOriginIndex([row], [row]);
+    const machine = boundUtf8WithDigest(row.computer, EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT, true);
+    expect(machine.startsWith(prefix + "…[truncated:")).toBe(true);
+    expect(soleRecordForOrigin({ ...origin, machine }, index)).toBe(row);
+    expect(soleRecordForOrigin({ ...origin, machine: machine.slice(1) }, index)).toBeNull();
+  });
+
+  it("preserves leading U+FEFF in a positioned computer name", () => {
+    const row = { ...original, computer: "\uFEFFHOST" };
+    const index = buildOriginIndex([row], [row]);
+    expect(soleRecordForOrigin({ ...origin, machine: row.computer }, index)).toBe(row);
+    expect(soleRecordForOrigin({ ...origin, machine: "HOST" }, index)).toBeNull();
+  });
+
   it("does not redirect a wrong-machine position to a matching event elsewhere", () => {
     const rows = [{ ...original, computer: "HOST-B" }, original];
     expect(resolveOriginRecords(origin, buildOriginIndex(rows, rows))).toEqual({ kind: "unresolvedInput" });

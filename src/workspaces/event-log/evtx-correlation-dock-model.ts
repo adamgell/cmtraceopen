@@ -1,3 +1,4 @@
+import { withSelectedChain } from "./evtx-correlation-selection";
 import { projectChainEvidence, type CorrelationChain } from "./evtx-correlation-chains";
 import { recordOrdinal, samePreviewOrigin } from "./evtx-correlation-load";
 import { scopeDisclosure } from "./evtx-correlation-copy";
@@ -51,7 +52,7 @@ export function activeDockChain(
       data.linkIdentity?.conflictingIds.has(member) ||
       (item ? !currentClaim(item, member, data) : data.duplicateOriginIds?.has(member));
   };
-  const chain = data.model.chains.find((row) =>
+  const chain = withSelectedChain(data, { memberId: id }).model?.chains.find((row) =>
     (row.strength === "exact" || row.strength === "candidate") && row.memberIds.includes(id) &&
     !row.rejectedEvidence && row.unresolvedMemberIds.length === 0);
   if (!chain) return null;

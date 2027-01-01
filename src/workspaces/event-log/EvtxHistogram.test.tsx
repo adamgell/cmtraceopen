@@ -316,6 +316,16 @@ describe("EvtxHistogram", () => {
     expect(screen.getByText(describeCoverage(2))).toBeInTheDocument();
   });
 
+  it("counts sequence-zero delivery gaps from distinct Live Tail watch generations", () => {
+    const first = {
+      source: "Application", kind: "tailDelivery", reason: "live tail batch 0 was not delivered",
+      tailSequence: 0, tailWatchGeneration: 1,
+    } as const;
+    seed({ coverageDetails: [first], tailCoverageGaps: [{ ...first, tailWatchGeneration: 2 }] });
+    render(<EvtxHistogram records={dayOfEvents()} loading={false} />);
+    expect(screen.getByText(describeCoverage(2))).toBeInTheDocument();
+  });
+
   it("counts a mirrored Live Tail refusal once across all three lists", () => {
     seed({
       coverageGaps: ["Security: access denied"],

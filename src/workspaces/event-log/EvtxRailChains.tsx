@@ -2,7 +2,8 @@ import { useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type Mo
 import { Button, tokens } from "@fluentui/react-components";
 import { getLogListMetrics } from "../../lib/log-accessibility";
 import { useUiStore } from "../../stores/ui-store";
-import { archiveChainRecord, chainListNotice, showChainInTable, withSelectedChain } from "./evtx-correlation-actions";
+import { archiveChainRecord, chainListNotice, showChainInTable } from "./evtx-correlation-actions";
+import { withSelectedChain } from "./evtx-correlation-selection";
 import {
   coverageGapNotice,
   edgeErrorNotice,

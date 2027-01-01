@@ -767,7 +767,32 @@ describe("active dock chain", () => {
     expect(activeDockChain(bind(log("entry"), inputs), data)).toBeNull();
   });
 
-  it("cannot open absent, ambiguous, coverage-blocked or capped rows", () => {
+  it("opens a verified candidate beyond the ranked prefix by its omitted row ID", () => {
+    const edges = Array.from({ length: CORRELATION_CHAIN_RENDER_LIMIT + 1 }, (_, i) =>
+      synthetic(i === 0 ? "pair" : `other-${i}`, rid(2 * i + 1), rid(2 * i + 2), i === 0 ? "candidate" : "exact"));
+    const items = edges.flatMap(({ key }, i) => [2 * i + 1, 2 * i + 2].map(n => {
+      const item = positioned(n);
+      item.origin.activityId = key.value;
+      if (i > 0) item.timestampMs += 75_000; // Keep stronger pairs outside the selected window.
+      return item;
+    }));
+    const inputRecords = items.map(({ origin, timestampMs }, i) => ({
+      ...recordFor(i + 1), timestampEpoch: timestampMs, activityId: origin.activityId,
+    }));
+    const binding = bind(positioned(2), inputRecords);
+    const data = { ...makeData({ items, edges }), inputRecords };
+    expect(binding?.uniqueSelectedId()).toBe(rid(2));
+    expect(binding?.verifiedMember(positioned(1))).toBe(true);
+    expect(binding?.verifiedMember(positioned(2))).toBe(true);
+    expect(data.model?.omittedCount).toBe(1);
+    const omitted = data.model?.beyondCap?.[0];
+    expect(omitted).toMatchObject({ strength: "candidate", members: [rid(1), rid(2)] });
+    expect(activeDockChain(binding, data)).toMatchObject({
+      id: omitted?.id, strength: "candidate", memberIds: [rid(1), rid(2)],
+    });
+  });
+
+  it("cannot open absent, ambiguous, coverage-blocked or unverified capped rows", () => {
     const binding = bind();
     const blocked = synthetic("pair", rid(1), rid(2));
     blocked.coverage = { state: "gap", gap: { source: "Live", reason: "missing channel" } };
@@ -779,6 +804,10 @@ describe("active dock chain", () => {
     const data = links(positioned(2), [...stronger, synthetic("pair", rid(1), rid(2), "candidate")]);
     expect(data.model?.omittedCount).toBe(1);
     expect(data.model?.linkedPairs.some(({ left, right }) => left === rid(2) || right === rid(2))).toBe(true);
-    expect(activeDockChain(binding, data)).toBeNull();
+    expect(activeDockChain(binding, {
+      ...data, scan: { ...data.scan, state: "incomplete", stoppedBy: "error" },
+    })).toBeNull();
+    expect(activeDockChain(binding, { ...data, currentDisputedOrdinals: new Set([0]) })).toBeNull();
+    expect(activeDockChain(binding, data, new Set([rid(2)]))).toBeNull();
   });
 });

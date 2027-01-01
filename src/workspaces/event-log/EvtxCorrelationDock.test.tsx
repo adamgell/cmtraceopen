@@ -615,6 +615,58 @@ it("discloses incomplete edge evidence without declaring the pair exact", async 
   expect(within(dock()).queryByText("Exact")).toBeNull();
 });
 
+it.each([
+  [false, null], [true, null], [false, 6], [true, 6], [false, 1], [true, 1],
+] as const)("Dock summary distinguishes unread peers and counts sources beyond five lanes (partial: %s, disputed ordinal: %s)", async (partial, disputed) => {
+  prepareDock();
+  const peer = partial ? 9 : 120;
+  // Eight observed events on seven channels. The unrelated rows close the center tie.
+  const records = [1, 2, 3, 4, 5, 6, 7, 8, peer].map(id => ({
+    ...recordFor(id), channel: id === peer ? "Linked" : id === 1 || id === 8 ? "System" : `Alpha${id}`,
+    activityId: id === 1 || id === peer ? "key-pair" : null,
+  }));
+  useEvtxStore.setState({ records, selectedRecordId: 1, isLoading: false,
+    selectedChannels: new Set(records.map(row => row.channel)) });
+  const items = records.map(({ id, timestampEpoch, channel, activityId }, inputOrdinal) => {
+    const item = eventItem(id, timestampEpoch);
+    if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
+    return { ...item, origin: { ...item.origin, channel, activityId, inputOrdinal, stableId: rid(id).replace("System", channel) } };
+  });
+  const edges = [synthetic("pair", rid(1), rid(peer).replace("System", "Linked"))];
+  const data = { ...makeData({ items, edges }), inputRecords: records,
+    currentDisputedOrdinals: new Set<number>(disputed === null ? [] : [disputed]) };
+  const status = { sessionId: "session", revision: 1, totalItems: items.length };
+  vi.spyOn(deps, "queryWindow").mockImplementation(async (_, startMs, endMs) => ({
+    ...status, startMs, endMs, offset: 0, windowItems: partial ? 9 : 8, windowItemsBeforeCenter: 0,
+    items: items.slice(0, 8), omittedItems: partial ? 1 : 0, nextOffset: partial ? 8 : null, serializedBytes: 4096,
+  }));
+  const page = vi.spyOn(deps, "queryTimelinePage").mockRejectedValue(new Error("Continuation failed"));
+  render(<EvtxCorrelationProvider value={data}>
+    <EvtxCorrelationDock nowEpoch={Date.now()} status={status} submitted={records} />
+  </EvtxCorrelationProvider>);
+  await settle();
+  const panel = within(dock());
+  expect(page.mock.calls.length > 0).toBe(partial);
+  expect(panel.getByRole("button", open)).toBeEnabled();
+  const steps = panel.getByRole("list", { name: "Chain entries in this window" });
+  expect(within(steps).getAllByRole("listitem")).toHaveLength(1);
+  expect(steps).toHaveTextContent("message 1");
+  expect(panel.getByText(/^around /)).toHaveTextContent(/5 sources shown/i);
+  expect(panel.queryByRole("button", { name: /message 7, Nearby/ })).toBeNull();
+  if (disputed === 1) {
+    expect(panel.queryByRole("button", { name: /message 2, Nearby/ })).toBeNull();
+    expect(panel.getByRole("button", { name: /message 6, Nearby/ })).toBeVisible();
+  } else {
+    expect(panel.getByRole("button", { name: /message 2, Nearby/ })).toBeVisible();
+    expect(panel.queryByRole("button", { name: /message 6, Nearby/ })).toBeNull();
+  }
+  expect.soft(dock()).toHaveTextContent(partial ? /at least 7 sources/i : /7 sources/i);
+  expect.soft(dock()).toHaveTextContent(partial
+    ? /1 of 2 entries[^.]*not among the entries read/i
+    : /1 of 2 entries[^.]*outside this window/i);
+  expect(dock()).not.toHaveTextContent(partial ? /outside this window/i : /not among the entries read|at least 7 sources/i);
+});
+
 it("counts a connector hidden with its sixth lane as omitted", async () => {
   show(false, "six lanes");
   await settle();
