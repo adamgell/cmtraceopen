@@ -1,0 +1,45 @@
+{
+  "inputSha256": "84291ae8db7efc2b8caa1ff2f7e12a2bd2a9079f97e0bec65d7510b03b331f0a",
+  "timelineWindows": [
+    {
+      "name": "dock",
+      "centerMs": 1791364318000,
+      "halfWidthMs": 75000,
+      "startMs": 1791364243000,
+      "endMs": 1791364393000,
+      "limit": 1000
+    },
+    {
+      "name": "dockContext-5000",
+      "centerMs": 1791364318000,
+      "halfWidthMs": 5000,
+      "startMs": 1791364313000,
+      "endMs": 1791364323000,
+      "limit": 1000
+    },
+    {
+      "name": "dockContext-30000",
+      "centerMs": 1791364318000,
+      "halfWidthMs": 30000,
+      "startMs": 1791364288000,
+      "endMs": 1791364348000,
+      "limit": 1000
+    },
+    {
+      "name": "dockContext-120000",
+      "centerMs": 1791364318000,
+      "halfWidthMs": 120000,
+      "startMs": 1791364198000,
+      "endMs": 1791364438000,
+      "limit": 1000
+    },
+    {
+      "name": "dockContext",
+      "centerMs": 1791364318000,
+      "halfWidthMs": 300000,
+      "startMs": 1791364018000,
+      "endMs": 1791364618000,
+      "limit": 1000
+    }
+  ]
+}
