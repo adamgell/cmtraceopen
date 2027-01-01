@@ -31,15 +31,18 @@ function prepareDock() {
   useEvtxCorrelationStore.getState().selectChain(null);
 }
 
-function show(partial = false, scenario?: "wrong total" | "event overdraw" | "bad entry" | "partial edges" | "six lanes") {
+function show(partial = false, scenario?: "wrong total" | "event overdraw" | "bad entry" | "partial edges" | "six lanes" | "UTC text") {
   prepareDock();
   const timed = [recordFor(1), { ...recordFor(2), channel: "Linked" }, recordFor(120)];
   if (scenario === "six lanes") {
     timed.splice(2, 1, ...[3, 5, 6, 7].map((n) => ({ ...recordFor(n), channel: `Alpha${n}` })));
   }
   const placed = timed.map(record => ({ ...record, activityId: record.id === 120 ? null : "key-pair" }));
-  const records = [...placed, { ...recordFor(4), timestampEpoch: null }];
-  useEvtxStore.setState({ records, selectedRecordId: 1, isLoading: false, timeZoneMode: "utc" });
+  const records = placed.map(record => scenario === "UTC text" && record.id === 120
+    ? { ...record, timestamp: new Date(record.timestampEpoch).toISOString(), timestampEpoch: null }
+    : record);
+  const submitted = [...records, { ...recordFor(4), timestampEpoch: null }];
+  useEvtxStore.setState({ records: submitted, selectedRecordId: scenario === "UTC text" ? 120 : 1, isLoading: false, timeZoneMode: "utc" });
   const items = placed.map(({ id, timestampEpoch, channel, activityId }, inputOrdinal) => {
     const item = eventItem(id, timestampEpoch);
     if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
@@ -55,8 +58,8 @@ function show(partial = false, scenario?: "wrong total" | "event overdraw" | "ba
     }
   }
   const totalEdges = edges.length + Number(scenario === "partial edges");
-  const scope = { visibleCount: records.length, loadedCount: records.length, textLogCount: 0 };
-  const data = { ...makeData({ items, edges, totalEdges, scope }), inputRecords: records };
+  const scope = { visibleCount: submitted.length, loadedCount: submitted.length, textLogCount: 0 };
+  const data = { ...makeData({ items, edges, totalEdges, scope }), inputRecords: submitted };
   const status = { sessionId: "session", revision: 1, totalItems: items.length };
   const query = vi.spyOn(deps, "queryWindow").mockImplementation(async (_, startMs, endMs) => {
     const rows = items.filter((item) => item.timestampMs >= startMs && item.timestampMs <= endMs);
@@ -83,7 +86,7 @@ function show(partial = false, scenario?: "wrong total" | "event overdraw" | "ba
   vi.spyOn(deps, "queryTimelinePage").mockRejectedValue(new Error("Continuation failed"));
   const dockStatus = scenario === "event overdraw" ? { ...status, eventItems: 1, logItems: 2 } : status;
   render(<EvtxCorrelationProvider value={data}>
-    <EvtxCorrelationDock status={dockStatus} submitted={records} />
+    <EvtxCorrelationDock status={dockStatus} submitted={submitted} />
   </EvtxCorrelationProvider>);
   return { query, data };
 }
@@ -148,6 +151,16 @@ it("draws the selected chain in its 75-second window and opens that chain", asyn
   fireEvent.click(screen.getByRole("button", open));
   expect(useEvtxLayoutStore.getState().activeView).toBe("correlation");
   expect(useEvtxCorrelationStore.getState().selectedChainId).toBe(chain.id);
+});
+
+it("centers the initial dock read on a Windows event with UTC text and no epoch", async () => {
+  const { query } = show(false, "UTC text");
+  await settle();
+  const center = recordFor(120).timestampEpoch;
+  expect(query).toHaveBeenCalledExactlyOnceWith("session", center - 75_000, center + 75_000, expect.any(Number));
+  const plot = within(screen.getByTestId("lane-plot"));
+  expect(plot.getByRole("button", { name: /message 120, Selected$/ })).toBeVisible();
+  expect(within(dock()).queryByRole("button", open)).toBeNull();
 });
 
 it("recenters, clears the prior chain and skips reads for an untimed selection", async () => {

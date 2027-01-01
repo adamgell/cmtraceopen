@@ -66,7 +66,6 @@ import {
 import { filesWindowAnchor } from "./evtx-comparison";
 import {
   countHiddenForWantOfTimestamp,
-  hasUsableTimestamp,
   selectVisibleRecords,
   type VisibleRecordsInput,
 } from "./evtx-filter";
@@ -567,7 +566,7 @@ export function EventLogWorkspace() {
   }, [linkAnalysis]);
   const needItems = activeView === "correlation" || showTableLinks || visibleRailTab === "chains" ||
     (visibleRailTab === "details" && detailStatus === linkAnalysis?.status) ||
-    (dockRecord !== null && hasUsableTimestamp(dockRecord));
+    (dockRecord !== null && submittedEventTime(dockRecord) !== null);
   const needsCorrelation = needItems || (visibleRailTab === "insights" && linkAnalysis !== null &&
     linkAnalysis.status.totalEdges > 0);
   const linkScope = useMemo(() => {
