@@ -1721,6 +1721,39 @@ fn an_undescribed_client_capture_cannot_claim_no_restart_is_pending() {
 }
 
 #[test]
+fn servicing_logs_alone_cannot_establish_that_no_restart_is_pending() {
+    let scenario = "install-failure-with-servicing-corroboration";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut bundle = build_bundle(scenario, &manifest);
+    assert_eq!(
+        analyze_fixture(&bundle).update_chain.reboot_pending,
+        Some(false)
+    );
+
+    bundle
+        .events
+        .retain(|event| event.context.evidence_ref.source_artifact_id != "wu-client-events");
+    let logs = std::mem::take(&mut bundle.supplemental_logs);
+    assert_eq!(analyze_fixture(&bundle).update_chain.reboot_pending, None);
+
+    bundle.supplemental_logs = logs;
+    let chain = analyze_fixture(&bundle).update_chain;
+    let [tx] = chain.transactions.as_slice() else {
+        panic!("expected one servicing-only transaction");
+    };
+    assert_eq!(tx.key.kb_article.as_deref(), Some("KB5000003"));
+    assert!(tx.evidence.is_empty());
+    assert_eq!(
+        tx.corroborating_evidence,
+        [
+            evidence_ref("cbs-log#2", "cbs-log"),
+            evidence_ref("dism-log#2", "dism-log"),
+        ]
+    );
+    assert_eq!(chain.reboot_pending, None);
+}
+
+#[test]
 fn excluded_client_restart_records_prevent_a_negative_restart_claim() {
     let scenario = "reboot-pending";
     let manifest = load_json(&scenario_root(scenario).join("manifest.json"));

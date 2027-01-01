@@ -2020,7 +2020,7 @@ fn reboot_pending_flag(
     {
         return Some(true);
     }
-    if transactions.is_empty() && !signals.client_evidence_present {
+    if !signals.client_evidence_present && transactions.iter().all(|tx| tx.evidence.is_empty()) {
         return None;
     }
     // An excluded client record can hide a restart.
