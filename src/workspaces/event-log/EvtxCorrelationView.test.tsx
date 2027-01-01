@@ -1258,13 +1258,13 @@ describe("the chain list (spec 8.11)", () => {
     render(<EvtxCorrelationProvider value={data}><Views /></EvtxCorrelationProvider>);
     const panel = screen.getByRole("tabpanel", { name: "Chains 102" });
     const titles = () => Array.from(panel.querySelectorAll("article"), card => card.getAttribute("aria-label"));
-    const ranked = first.map(row => row.title);
+    const ranked = first.map(row => `${row.title}, Exact, 2 entries`);
     expect(titles()).toEqual(ranked);
     expect(panel.querySelector('article[aria-current="true"]')).toBeNull();
     expect(panel).toHaveTextContent(/2 omitted/);
 
     act(() => useEvtxStore.setState({ selectedRecordId: 202 }));
-    expect(titles()).toEqual([...ranked, `${target.title}, contains the selected entry`]);
+    expect(titles()).toEqual([...ranked, `${target.title}, Exact, 2 entries, contains the selected entry`]);
     expect(panel).toHaveAccessibleName("Chains 102");
     expect(panel).toHaveTextContent(/1 omitted/);
     const card = within(panel).getByRole("article", { current: true });

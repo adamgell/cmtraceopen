@@ -105,6 +105,7 @@ interface EventDiagnosisPanelProps {
   chainCounts?: CorrelationChainModel["counts"] | null;
   unplacedLine?: string | null;
   unplacedListUpdating?: boolean;
+  canOpenCorrelation?: boolean;
   /** Original ordered input of the displayed diagnosis. */
   records?: readonly EvtxRecord[];
   /** The rail can publish chart rows independently while the first diagnosis builds. */
@@ -945,11 +946,13 @@ function CorrelationSummaryCard({
   counts,
   unplacedLine,
   unplacedListUpdating,
+  canOpenCorrelation,
   sizes,
 }: {
   counts: CorrelationChainModel["counts"] | null;
   unplacedLine: string | null;
   unplacedListUpdating: boolean;
+  canOpenCorrelation: boolean;
   sizes: RailSizes;
 }) {
   const { cardSecondary } = useRailTextColors();
@@ -975,7 +978,7 @@ function CorrelationSummaryCard({
           Review unplaced lines
         </button>
       )}
-      {counts && !unplacedListUpdating && (
+      {counts && canOpenCorrelation && !unplacedListUpdating && (
         <button ref={returnFocusOnReviewButtonRemoval} type="button" style={linkButtonStyle} onClick={() => openCorrelationView()}>
           Open correlation view
         </button>
@@ -1123,6 +1126,7 @@ export const EventDiagnosisPanel = memo(function EventDiagnosisPanel({
   chainCounts = null,
   unplacedLine = null,
   unplacedListUpdating = false,
+  canOpenCorrelation = true,
   records,
   chartRecords = records,
   updating = false,
@@ -1325,6 +1329,7 @@ export const EventDiagnosisPanel = memo(function EventDiagnosisPanel({
         sizes={sizes}
         unplacedLine={updating ? null : unplacedLine}
         unplacedListUpdating={unplacedListUpdating}
+        canOpenCorrelation={canOpenCorrelation}
       />
 
       {(hasDetails || events.omitted > 0) && (

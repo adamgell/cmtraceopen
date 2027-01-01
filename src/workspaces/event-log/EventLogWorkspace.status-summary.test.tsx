@@ -1507,8 +1507,10 @@ describe("EventLogWorkspace status summary", () => {
         expect(await chains.findByText("No linked events. Correlation requires a shared identifier; time proximity alone is not a link.")).toBeVisible();
         expect(chains.queryByRole("button", { name: /^Open in correlation view\b/i })).toBeNull();
       } else {
-        const candidate = await chains.findByRole("article", { name: "103 · message 3" });
-        expect(chains.getAllByRole("article")).toEqual([chains.getByRole("article", { name: "101 · message 1" }), candidate]);
+        const candidate = await chains.findByRole("article", { name: "103 · message 3, Candidate, 3 entries" });
+        expect(chains.getAllByRole("article")).toEqual([
+          chains.getByRole("article", { name: "101 · message 1, Exact, 2 entries" }), candidate,
+        ]);
         const open = within(candidate).getByRole("button", { name: "Open in correlation view: 103 · message 3" });
         open.focus();
         fireEvent.click(open);
@@ -1618,7 +1620,7 @@ describe("EventLogWorkspace status summary", () => {
       useEvtxStore.setState({ filterEventIds: "101-105" });
       useEvtxLayoutStore.getState().setActiveView("correlation");
       const chains = renderChainsPreview(submitted, [...fixtureEdges("exactPair"), ...fixtureEdges("secondaryGroup3", 2)]);
-      const card = await chains.findByRole("article", { name: "103 · message 3" }, { timeout: 3_000 });
+      const card = await chains.findByRole("article", { name: "103 · message 3, Candidate, 3 entries" }, { timeout: 3_000 });
       const show = within(card).getByRole("button", { name: "Show in table: 103 · message 3" });
       show.focus();
       fireEvent.click(show);
@@ -1644,7 +1646,7 @@ describe("EventLogWorkspace status summary", () => {
       loadFiles(submitted);
       useEvtxLayoutStore.getState().setActiveView("correlation");
       const chains = renderChainsPreview(submitted, fixtureEdges("exactPair"));
-      const card = await chains.findByRole("article", { name: "101 · message 1" }, { timeout: 3_000 });
+      const card = await chains.findByRole("article", { name: "101 · message 1, Exact, 2 entries" }, { timeout: 3_000 });
       const show = within(card).getByRole("button", { name: "Show in table: 101 · message 1" });
       show.focus();
       fireEvent.click(show);
@@ -1667,7 +1669,8 @@ describe("EventLogWorkspace status summary", () => {
       for (const edge of edges) edge.evidence = [];
       if (mode === "partial") edges.push(...fixtureEdges("secondaryPair", 1));
       const chains = renderChainsPreview(records, edges);
-      const card = await chains.findByRole("article", { name: "101 · message 1" }, { timeout: 3_000 });
+      const name = mode === "partial" ? "101 · message 1, Candidate, 3 entries" : "101 · message 1, Exact, 2 entries";
+      const card = await chains.findByRole("article", { name }, { timeout: 3_000 });
       expect(within(card).getByText(qualification)).toBeVisible();
       expect(card).not.toHaveTextContent(/ActivityId|matches across|identifier values link/i);
     });

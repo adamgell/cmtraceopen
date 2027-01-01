@@ -165,6 +165,11 @@ export function EvtxInsightsRail({
   const counts = data?.counts;
   const awaitingItems = data?.stage === "edgesOnly" || data?.stage === "scanning";
   const budgetLimited = data?.stage === "ready" && data.scan.state === "incomplete" && data.scan.stoppedBy === "budget";
+  // The first-page unplaced list is independent of the linked-item lookup budget.
+  const reviewBlocked = unplacedListUpdating || (budgetLimited && (
+    !chains?.model || data.updating || data.inputRecords !== records || Boolean(error) ||
+    (data.unplacedList?.total ?? 0) <= 0
+  ));
   // Complete edge counts can precede the list or outlive a budget-limited item scan.
   const summaryModel = awaitingItems ||
     (budgetLimited && chains?.model != null && !data.updating && data.scan.error === null && counts?.builtFor === data.builtFor)
@@ -172,8 +177,9 @@ export function EvtxInsightsRail({
       counts.edges.error === null && counts.model.edgeInputComplete &&
       !counts.gaps.global && !counts.gaps.previewCut ? counts.model : null
     : chains?.canCount ? chains.model : null;
-  const earlyLinks = awaitingItems && summaryModel ? summaryModel.counts.exact + summaryModel.counts.candidate : 0;
-  const chainCount = earlyLinks > 0 ? earlyLinks : chains?.count ?? null;
+  const summaryLinks = (awaitingItems || budgetLimited) && summaryModel
+    ? summaryModel.counts.exact + summaryModel.counts.candidate : 0;
+  const chainCount = summaryLinks > 0 ? summaryLinks : chains?.count ?? null;
 
   // The diagnosis is cleared while it rebuilds. Keep showing the previous build, marked as
   // updating, so the reader's place survives a live-tail batch; drop it on failure or no input.
@@ -361,7 +367,8 @@ export function EvtxInsightsRail({
           summary={shownSummary}
           chainCounts={sameSummary && summaryModel && summaryModel.totalCount > 0 ? summaryModel.counts : null}
           unplacedLine={unplacedLine}
-          unplacedListUpdating={unplacedListUpdating || budgetLimited}
+          unplacedListUpdating={reviewBlocked}
+          canOpenCorrelation={!budgetLimited}
           records={insightsActive ? shown?.records : undefined}
           chartRecords={cardRecords}
           updating={updating}
@@ -385,6 +392,7 @@ export function EvtxInsightsRail({
           role="tabpanel"
           id={evtxRailPanelId("chains")}
           aria-labelledby={evtxRailTabId("chains")}
+          aria-busy={chains?.lookup ? true : undefined}
           tabIndex={0}
           style={{ flex: 1, minHeight: 0, overflowY: "auto", padding: "12px", overflowWrap: "anywhere" }}
         >
@@ -392,7 +400,7 @@ export function EvtxInsightsRail({
             chains={chains}
             selectedRecord={selectedRecord ?? null}
             disputedOrdinals={shownDisputes}
-            canReviewUnplaced={!updating && !error && !data?.updating && !unplacedListUpdating && !budgetLimited}
+            canReviewUnplaced={!updating && !error && !data?.updating && !reviewBlocked}
           />
         </div>
       )}
