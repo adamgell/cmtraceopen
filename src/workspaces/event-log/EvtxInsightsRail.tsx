@@ -409,6 +409,19 @@ export function EvtxInsightsRail({
           tabIndex={0}
           style={{ flex: 1, minHeight: 0, overflowY: "auto", padding: "12px", overflowWrap: "anywhere" }}
         >
+          {lookup && summaryModel && (summaryLinks > 0 || unplacedLine) && (
+            <div style={{ display: "grid", gap: "6px", color: railText.secondary }}>
+              {summaryLinks > 0 && (
+                <>
+                  <div style={{ color: railText.primary, fontVariantNumeric: "tabular-nums" }}>
+                    {formatCount(summaryModel.counts.exact)} exact · {formatCount(summaryModel.counts.candidate)} candidate
+                  </div>
+                  <div>Waiting for timeline origins before showing chain details.</div>
+                </>
+              )}
+              {unplacedLine && <div>{unplacedLine}</div>}
+            </div>
+          )}
           <EvtxRailChains
             chains={chains}
             selectedRecord={selectedRecord ?? null}

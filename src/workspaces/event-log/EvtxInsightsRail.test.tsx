@@ -621,6 +621,32 @@ describe("EvtxInsightsRail", () => {
       },
     );
 
+    it("marks and scopes the submitted Windows event past an identical loaded twin", () => {
+      const cited = recordFor(2);
+      const twin = { ...cited, id: 42 };
+      const peer = recordFor(1);
+      const inputRecords = [cited, peer];
+      useEvtxStore.setState({ records: [twin, cited, peer], selectedRecordId: twin.id });
+      useEvtxLayoutStore.setState({ railTab: "chains" });
+      const data = makeData({ ...positionedPair(), scope: { visibleCount: 2, loadedCount: 3, textLogCount: 0 } });
+      const chains = railChainsFor({ ...data, inputRecords }, true, { missing: false, filtered: true }, null);
+      render(<EvtxInsightsRail summary={null} records={inputRecords} chains={chains} />);
+      const panel = within(screen.getByRole("tabpanel", { name: /^Chains/ }));
+      expect(panel.getByRole("article")).not.toHaveAttribute("aria-current");
+      expect(panel.getByRole("article")).not.toHaveAccessibleName(/contains the selected entry/);
+      act(() => useEvtxStore.setState({ selectedRecordId: cited.id }));
+      const card = panel.getByRole("article", { current: true });
+      expect(card).toHaveAccessibleName(/contains the selected entry$/);
+      fireEvent.click(within(card).getByRole("button", { name: /^Show in table:/ }));
+      const scope = useEvtxStore.getState().recordScope;
+      expect(scope?.kind).toBe("chain");
+      expect(scope?.records.size).toBe(2);
+      expect(scope?.records.has(cited)).toBe(true);
+      expect(scope?.records.has(peer)).toBe(true);
+      expect(scope?.records.has(twin)).toBe(false);
+      expect(scope?.counts.ambiguous).toBe(0);
+    });
+
     it("withdraws the selected Chain only when its submitted event is disputed outside the lookup", () => {
       const pair = positionedPair();
       const records = [recordFor(2), recordFor(1)];
@@ -927,22 +953,90 @@ describe("EvtxInsightsRail", () => {
       return { data, rail };
     }
 
-    it.each(["current", "stale"])("shows replacement lookup progress only for current inputs while retaining older detail (%s counts)", (mode) => {
+    function expectWaitingSummary(panel: HTMLElement, strength: "exact" | "candidate") {
+      expect(tab("Chains 1")).toBeVisible();
+      expect(within(panel).getByText(new RegExp(`\\b1 ${strength}\\b`, "i"))).toBeVisible();
+      expect(panel).toHaveTextContent(/waiting|loading|being read|being verified|until .*loaded/i);
+      expect(panel).not.toHaveTextContent(/message \d+|ActivityId|No linked events|No chains were found/i);
+      expect(within(panel).queryByRole("article")).toBeNull();
+      expect(within(panel).queryByRole("button")).toBeNull();
+      expect(panel.querySelector('[aria-live]:not([aria-live="off"]), [role="status"], [role="alert"], [role="log"], output')).toBeNull();
+    }
+
+    it("keeps the current unplaced summary readable during an ambiguous-only lookup", () => {
+      const edges = fixtureEdges("group3");
+      const ids = idsOf(edges);
+      const records = [...ids.map(id => recordFor(numberOf(id))),
+        { ...recordFor(99), timestamp: "", timestampEpoch: null }];
+      const line = "1 timeline item could not be placed: no timestamp";
+      useEvtxStore.setState({ records });
+      useEvtxLayoutStore.setState({ railTab: "chains", activeView: "table" });
+      const data = makeData({
+        items: [], edges, hasItems: false, stage: "scanning", scan: { state: "idle" },
+        unplacedList: { items: [], total: 1 }, unplaced: { unplacedListComplete: false },
+        nextScan: { state: "running", stoppedBy: null, error: null,
+          progress: { checkedIds: 1, totalIds: ids.length, retainedItems: 0 } },
+      });
+      data.inputRecords = records;
+      const chains = railChainsFor(data, true, { missing: false, filtered: false }, line);
+      render(<EvtxInsightsRail summary={null} records={records} chains={chains} unplacedLine={line} />);
+      const panel = screen.getByRole("tabpanel", { name: /^Chains/ });
+      expect(panel).toHaveAttribute("aria-busy", "true");
+      expect(tab("Chains")).toBeVisible();
+      expect(within(panel).queryByRole("article")).toBeNull();
+      expect(within(panel).queryByRole("button")).toBeNull();
+      expect(panel).not.toHaveTextContent(/No linked events|No chains were found|message \d+|ActivityId/i);
+      expect(within(panel).getByText(line)).toBeVisible();
+    });
+
+    it.each(["pending", "failed"])("keeps verified lookup counts readable with a %s diagnosis at the rail boundary", (state) => {
       const { data } = pairRail();
       useEvtxLayoutStore.setState({ activeView: "table" });
-      const chains = railChainsFor({
-        ...data, stage: "scanning", updating: true,
-        counts: makeCounts({ ...positionedPair(), builtFor: "session:2", updating: mode === "stale" }),
+      const scanning = makeData({
+        items: [], edges: positionedPair().edges, hasItems: false, stage: "scanning", scan: { state: "idle" },
         nextScan: { state: "running", stoppedBy: null, error: null,
           progress: { checkedIds: 1, totalIds: 2, retainedItems: 0 } },
-      }, false, { missing: false, filtered: false }, null);
-      render(<EvtxInsightsRail summary={null} records={data.inputRecords} chains={chains} />);
+      });
+      scanning.inputRecords = data.inputRecords;
+      const chains = railChainsFor(scanning, true, { missing: false, filtered: false }, null);
+      render(<EvtxInsightsRail summary={null} records={data.inputRecords} chains={chains}
+        pending={state === "pending"} error={state === "failed" ? "Diagnosis failed" : null} />);
+      const panel = screen.getByRole("tabpanel", { name: /^Chains/ });
+      expectLookupProgress(panel, "table", 1);
+      expectWaitingSummary(panel, "exact");
+    });
+
+    it.each(["current", "stale", "partial"])("shows replacement lookup progress only for current inputs while retaining older detail (%s counts)", (mode) => {
+      const { data } = pairRail();
+      useEvtxLayoutStore.setState({ activeView: "table" });
+      const edges = fixtureEdges("secondaryPair", 10);
+      const line = "1 timeline item could not be placed: no timestamp";
+      const records = [...idsOf(edges).map(id => recordFor(numberOf(id))),
+        { ...recordFor(99), timestamp: "", timestampEpoch: null }];
+      useEvtxStore.setState({ records });
+      const chains = railChainsFor({
+        ...data, stage: "scanning", updating: true,
+        counts: makeCounts({ items: [], edges, builtFor: "session:2", updating: mode === "stale",
+          totalEdges: edges.length + Number(mode === "partial") }),
+        nextScan: { state: "running", stoppedBy: null, error: null,
+          progress: { checkedIds: 1, totalIds: 2, retainedItems: 0 } },
+      }, false, { missing: false, filtered: false }, line);
+      render(<EvtxInsightsRail summary={null} records={records} chains={chains}
+        unplacedLine={line} unplacedListUpdating />);
       const panel = screen.getByRole("tabpanel", { name: /^Chains/ });
       expect(within(panel).queryByRole("article")).toBeNull();
       expect(within(panel).queryByRole("button")).toBeNull();
+      expect(panel).not.toHaveTextContent(/1 exact|message \d+|ActivityId/i);
+      if (mode !== "stale") expectLookupProgress(panel, "table", 1);
       if (mode === "current") {
-        expectLookupProgress(panel, "table", 1);
+        expectWaitingSummary(panel, "candidate");
+        expect(within(panel).getByText(line)).toBeVisible();
       } else {
+        expect(within(panel).queryByText(line)).toBeNull();
+        expect(tab("Chains")).toBeVisible();
+        expect(panel).not.toHaveTextContent(/1 candidate/i);
+      }
+      if (mode === "stale") {
         expect(panel).not.toHaveAttribute("aria-busy", "true");
         expect(screen.queryByText(/Looking up/i)).toBeNull();
         expect(screen.queryByText(/^\d+ of 2$/)).toBeNull();
@@ -953,24 +1047,33 @@ describe("EvtxInsightsRail", () => {
     it.each(["table", "correlation"] as const)("keeps lookup counts out of live regions and clears progress when items arrive (%s)", (view) => {
       const { data, rail } = pairRail();
       useEvtxLayoutStore.setState({ activeView: view });
+      const line = "1 timeline item could not be placed: no timestamp";
+      const records = [...data.inputRecords, { ...recordFor(9), timestamp: "", timestampEpoch: null }];
+      useEvtxStore.setState({ records });
       const page = (checkedIds: number) => {
         const scanning = makeData({
           items: [], edges: positionedPair().edges, hasItems: false, stage: "scanning", scan: { state: "idle" },
+          unplacedList: { items: [], total: 1 }, unplaced: { unplacedListComplete: false },
           nextScan: { state: "running", stoppedBy: null, error: null,
             progress: { checkedIds, totalIds: 2, retainedItems: 0 } },
         });
-        scanning.inputRecords = data.inputRecords;
-        const chains = railChainsFor(scanning, true, { missing: false, filtered: false }, null);
-        return <EvtxInsightsRail summary={null} records={data.inputRecords} chains={chains} />;
+        scanning.inputRecords = records;
+        const chains = railChainsFor(scanning, true, { missing: false, filtered: false }, line);
+        return <EvtxInsightsRail summary={null} records={records} chains={chains} unplacedLine={line} />;
       };
       const { rerender } = render(page(1));
       const panel = screen.getByRole("tabpanel", { name: /^Chains/ });
       const status = expectLookupProgress(panel, view, 1);
       expect(screen.queryByText(/Reading correlation edges/i)).toBeNull();
-      expect(within(panel).queryByRole("button", { name: "Retry" })).toBeNull();
+      expectWaitingSummary(panel, "exact");
+      expect(within(panel).getByText(line)).toBeVisible();
       rerender(page(2));
       expect(expectLookupProgress(panel, view, 2)).toBe(status);
+      expectWaitingSummary(panel, "exact");
+      expect(within(panel).getByText(line)).toBeVisible();
+      act(() => useEvtxStore.setState({ records: [...data.inputRecords] }));
       rerender(rail(true));
+      expect(within(panel).queryByText(line)).toBeNull();
       expect(panel).not.toHaveAttribute("aria-busy", "true");
       expect(screen.queryByText(/Looking up/i)).toBeNull();
       expect(screen.queryByText(/^\d+ of 2$/)).toBeNull();
