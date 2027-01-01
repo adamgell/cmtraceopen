@@ -3260,6 +3260,9 @@ describe("a session that changes", () => {
 
   it.each([
     ["explicit flag", "k100", "k100", false],
+    ["unpositioned contradiction", "k100", "other", false],
+    ["unpositioned absent", "k100", null, true],
+    ["unpositioned agreement", "k100", "k100", true],
     ["preview contradicts", "k100", "other", false],
     ["submission contradicts", "other", "k100", false],
     ["both contradict", "other", "other", false],
@@ -3276,7 +3279,8 @@ describe("a session that changes", () => {
     });
     const observedRecords = submitted === "k100" ? cleanRecords : cleanRecords.map((record, ordinal) =>
       ordinal === 201 ? { ...record, activityId: submitted } : record);
-    const observedRevision = observedRecords === cleanRecords ? 1 : 2;
+    const unpositioned = mode.startsWith("unpositioned ");
+    const observedRevision = !unpositioned && observedRecords === cleanRecords ? 1 : 2;
     const { result, rerender } = renderHook(input => useEvtxCorrelation(input), { initialProps: NONE });
     let chainId = "";
     for (const step of ["clean", "observed", "retry", "new revision"] as const) {
@@ -3296,6 +3300,7 @@ describe("a session that changes", () => {
         origin.inputOrdinal = inputOrdinal;
         origin.activityId = requireFixture(cleanRecords[inputOrdinal]).activityId;
         if (step === "observed" && inputOrdinal === 201) {
+          if (unpositioned) delete origin.inputOrdinal;
           if (preview === null) delete origin.activityId;
           else origin.activityId = preview;
           if (mode === "explicit flag") origin.identityConflicts = ["activityId"];
@@ -3323,7 +3328,8 @@ describe("a session that changes", () => {
       }
       if (step === "clean") chainId = requireFixture(result.current.model?.beyondCap?.[0]).id;
       const displayed = withSelectedChain(result.current, { chainId });
-      if (visible) {
+      // A supported pair can remain counted before both unplaced records have verified positions.
+      if (visible && !(unpositioned && step === "observed")) {
         expect(displayed.model?.chains[100]).toMatchObject({ id: chainId, memberIds: [],
           unresolvedMemberIds: ["item-10000", "item-10001"] });
       } else {

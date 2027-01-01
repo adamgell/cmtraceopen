@@ -596,7 +596,12 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
         if (origin.kind !== "event") continue;
         if (origin.identityConflicts?.length) evidence.identityConflictIds.add(origin.stableId);
         const ordinal = origin.inputOrdinal;
-        if (!status.totalEdges || ordinal === undefined) continue;
+        if (!status.totalEdges) continue;
+        if (ordinal === undefined) {
+          if (!evidence.identityConflictIds.has(origin.stableId) &&
+              rememberUnpositionedFields(evidence.competingCitations, origin)) fieldsChanged = true;
+          continue;
+        }
         const record = options.inputRecords?.[ordinal];
         if (!record || record.originKind === "log" || submittedEventTime(record) !== null ||
             soleRecordForOrigin(origin, buildOriginIndex([record], options.inputRecords)) !== record) continue;
