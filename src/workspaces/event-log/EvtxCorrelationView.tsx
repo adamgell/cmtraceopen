@@ -758,8 +758,9 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
       .join(". ");
   }, [model, chainLabel, groupLabels, data.updating, data.error, data.stage, gapNotice]);
   const showingChain = chain?.strength === "exact" || chain?.strength === "candidate";
-  const lossNotice = !lossApplies || selectionPending || loss.speech === "done" ? null
+  const lossNotice = !lossApplies || loss.speech === "done" ? null
     : loss.kind === "chain" ? selectionNotice
+    : data.updating || data.unplacedList?.total !== 0 ? null
     : `Nothing is listed under Not placed any more${showingChain ? ", showing a chain" : ""}`;
   const scopedAnnouncement = useMemo(
     () => ({

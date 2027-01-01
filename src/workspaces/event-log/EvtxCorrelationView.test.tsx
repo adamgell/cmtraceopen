@@ -645,6 +645,25 @@ describe("Not placed in Correlation", () => {
       expect(screen.getByTestId("unplaced-pane")).toBeInTheDocument();
     };
 
+    it("announces a confirmed empty Not placed pane once while chain edges are partial", () => {
+      vi.useFakeTimers();
+      const initial = pairData({ builtFor: "session:1", unplacedList: one });
+      const { update } = show(initial);
+      open();
+      update(pairData({
+        builtFor: "session:2", unplacedList: none, unplaced: { unplacedListComplete: true },
+        totalEdges: 2, edgeState: { error: "edges down", complete: false },
+        scan: { state: "complete" }, updating: false,
+      }));
+      expect(screen.queryByTestId("unplaced-pane")).toBeNull();
+      expect(screen.getByRole("option", { selected: true })).toHaveAttribute("data-chain-id", requireFixture(initial.model?.chains[0]).id);
+      settle();
+      expect.soft(announcer().textContent).toBe(`1 chain. Correlation edges are partial. ${notice}, showing a chain`);
+      update(pairData({ builtFor: "session:3", unplacedList: none }));
+      settle();
+      expect(announcer()).toHaveTextContent(/^1 chain$/);
+    });
+
     it("names no replacement when no chains remain", () => {
       vi.useFakeTimers();
       const { update } = show(makeData({ items: [], edges: [], builtFor: "session:1", unplacedList: one }));
