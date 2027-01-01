@@ -4425,12 +4425,16 @@ mod screenshot_replies {
     const REGENERATE: &str = "regenerate with `node e2e/fixtures/capture-event-log-replies.mjs`";
 
     /// Replays the UI's call sequence over `input`: create, append in chunks, finalize, every
-    /// timeline page, requested windows, diagnose. Builds the session directly (no Tauri runtime).
+    /// timeline page, linked origins, requested windows, diagnose. Uses no Tauri runtime.
     fn engine_replies_for_input(
         input: &serde_json::Value,
         mut windows: serde_json::Value,
     ) -> serde_json::Value {
         let records: Vec<EvtxRecord> = serde_json::from_value(input["records"].clone()).unwrap();
+        let entries: Vec<LogEntry> = match input.get("entries") {
+            Some(value) => serde_json::from_value(value.clone()).expect("log entry array"),
+            None => Vec::new(),
+        };
         let gaps: Vec<EvtxCoverageGap> =
             serde_json::from_value(input["coverageGaps"].clone()).unwrap();
         let chunk_limit = input["chunkRecordLimit"].as_u64().unwrap() as usize;
@@ -4450,12 +4454,47 @@ mod screenshot_replies {
             append.push(session.append_inputs(inputs, Vec::new()).unwrap());
             chunk_counts.push(chunk.len());
         }
+        let mut entry_counts = vec![0; chunk_counts.len()];
+        for chunk in entries.chunks(chunk_limit) {
+            let inputs = chunk
+                .iter()
+                .cloned()
+                .map(EventLogAnalysisLogEntryInput::complete)
+                .collect();
+            append.push(session.append_inputs(Vec::new(), inputs).unwrap());
+            chunk_counts.push(0);
+            entry_counts.push(chunk.len());
+        }
         let finalize = session.finalize().unwrap();
         let mut pages = Vec::new();
+        let mut origins = None;
         let mut offset = 0u64;
         loop {
             let page = session.page(offset, page_size).unwrap();
             let next = page.next_offset;
+            if offset == 0 && page.total_edges > 0 {
+                assert_eq!(usize_to_u64(page.edges_preview.len()), page.total_edges);
+                let mut seen = HashSet::new();
+                let mut origin_ids = Vec::new();
+                for edge in &page.edges_preview {
+                    for id in std::iter::once(&edge.from_id)
+                        .chain(&edge.to_id)
+                        .chain(&edge.candidate_ids)
+                    {
+                        if seen.insert(id) {
+                            origin_ids.push(id.clone());
+                        }
+                    }
+                }
+                let lookup = session
+                    .timeline_origins(finalize.revision, &origin_ids, 0, 0)
+                    .unwrap();
+                assert!(lookup.next_offset.is_none());
+                assert!(lookup.omitted_by.is_none());
+                assert!(lookup.not_found_ids.is_empty());
+                assert_eq!(lookup.items.len(), origin_ids.len());
+                origins = Some(serde_json::json!({ "originIds": origin_ids, "page": lookup }));
+            }
             pages.push(serde_json::json!({ "offset": offset, "limit": page_size, "page": page }));
             match next {
                 Some(next) => offset = next,
@@ -4477,11 +4516,13 @@ mod screenshot_replies {
         serde_json::json!({
             "sessionId": session_id,
             "appendChunkRecordCounts": chunk_counts,
+            "appendChunkEntryCounts": entry_counts,
             "diagnoseCoverageGaps": gaps,
             "create": create,
             "append": append,
             "finalize": finalize,
             "timelinePages": pages,
+            "timelineOrigins": origins,
             "timelineWindows": windows,
             "diagnosis": diagnosis,
         })
@@ -4545,7 +4586,9 @@ mod screenshot_replies {
             "-resize-start",
             "-resize-end",
             "-finding",
+            "-brush-text",
             "-triage",
+            "-linked",
         ] {
             assert_engine_replies(
                 &format!("event-log-engine{scope}-input.json"),
@@ -4575,12 +4618,17 @@ mod screenshot_replies {
              e2e/fixtures/{input_name}; {REGENERATE} (do not hand-edit the replies)"
         );
 
-        let windows = if input_name == "event-log-engine-input.json" {
-            let mut manifest = read_fixture("event-log-engine-windows.json");
+        let window_file = match input_name {
+            "event-log-engine-input.json" => Some("event-log-engine-windows.json"),
+            "event-log-engine-linked-input.json" => Some("event-log-engine-linked-windows.json"),
+            _ => None,
+        };
+        let windows = if let Some(name) = window_file {
+            let mut manifest = read_fixture(name);
             assert_eq!(
                 manifest["inputSha256"].as_str(),
                 Some(input_sha256.as_str()),
-                "event-log-engine-windows.json does not match {input_name}; {REGENERATE}"
+                "{name} does not match {input_name}; {REGENERATE}"
             );
             manifest["timelineWindows"].take()
         } else {
