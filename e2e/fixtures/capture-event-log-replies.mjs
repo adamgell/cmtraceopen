@@ -10,7 +10,7 @@
  * REAL engine (`EventLogAnalysisSession` in src-tauri/src/event_log/analysis_session.rs) over the
  * fixture's records and writes down exactly what it answers, with the same call sequence the UI
  * makes (event-analysis-session.ts): create, append in chunks of 1,000 records, finalize, every
- * timeline page of 1,000, then diagnose with the coverage gaps.
+ * timeline page of 1,000, the requested timeline windows, then diagnose with the coverage gaps.
  *
  * Why not the debug IPC bridge (127.0.0.1:1422)
  * ---------------------------------------------
@@ -157,24 +157,39 @@ function publishFixtures(pairs) {
   }
 }
 
+function windowsMatch(input, replies) {
+  const answers = replies.timelineWindows;
+  return Array.isArray(answers) && answers.length === input.timelineWindows.length &&
+    input.timelineWindows.every((request, i) => {
+      const answer = answers[i];
+      const window = answer?.window;
+      return Object.entries(request).every(([key, value]) => answer?.[key] === value) &&
+        window?.sessionId === input.sessionId && window.revision === replies.finalize?.revision &&
+        window.startMs === request.startMs && window.endMs === request.endMs;
+    });
+}
+
 const inputs = captureInputs(buildParseResult());
 const sourceHash = engineSourceSha256();
 
 if (process.argv.includes("--check")) {
   const problems = [];
   for (const { name, parseResult, inputPath, repliesPath } of inputs) {
-    if (!existsSync(inputPath) || readFileSync(inputPath, "utf8") !== JSON.stringify(engineInput(parseResult))) {
+    const input = engineInput(parseResult, name);
+    if (!existsSync(inputPath) || readFileSync(inputPath, "utf8") !== JSON.stringify(input)) {
       problems.push(`${name} input is missing or differs from the dataset`);
     }
     if (!existsSync(repliesPath)) {
       problems.push(`${name} replies are missing`);
       continue;
     }
-    const { provenance, sessionId, diagnosis } = JSON.parse(readFileSync(repliesPath, "utf8"));
-    if (sessionId !== engineInput(parseResult).sessionId || !diagnosis?.overview) {
+    const replies = JSON.parse(readFileSync(repliesPath, "utf8"));
+    const { provenance, sessionId, diagnosis } = replies;
+    if (sessionId !== input.sessionId || !diagnosis?.overview) {
       problems.push(`${name} replies lack the expected session ID or diagnosis`);
     }
-    if (provenance?.inputSha256 !== engineInputSha256(parseResult)) {
+    if (!windowsMatch(input, replies)) problems.push(`${name} timeline windows differ from the requests`);
+    if (provenance?.inputSha256 !== engineInputSha256(parseResult, name)) {
       problems.push(`${name} dataset changed since capture`);
     }
     if (provenance?.engineSourceSha256 !== sourceHash) {
@@ -200,7 +215,8 @@ const engineTreeDirty = git("status", "--porcelain", "--", ...DIRTY_PATHS) !== "
 function capture({ name, parseResult, inputPath: targetInput, repliesPath }, tempDir) {
   const inputPath = path.join(tempDir, `${name}-input.json`);
   const outputPath = path.join(tempDir, `${name}-output.json`);
-  const inputText = JSON.stringify(engineInput(parseResult));
+  const input = engineInput(parseResult, name);
+  const inputText = JSON.stringify(input);
   writeFileSync(inputPath, inputText);
 
   execFileSync(
@@ -221,9 +237,10 @@ function capture({ name, parseResult, inputPath: targetInput, repliesPath }, tem
   }
 
   const engine = JSON.parse(readFileSync(outputPath, "utf8"));
-  if (engine.sessionId !== engineInput(parseResult).sessionId || !engine.diagnosis?.overview) {
+  if (engine.sessionId !== input.sessionId || !engine.diagnosis?.overview) {
     throw new Error("the capture output is not an engine reply set (missing sessionId or diagnosis)");
   }
+  if (!windowsMatch(input, engine)) throw new Error(`${name} capture returned mismatched timeline windows`);
   const replies = {
     about:
       "Replies captured from the real event-log analysis engine (EventLogAnalysisSession) over the " +
@@ -234,7 +251,7 @@ function capture({ name, parseResult, inputPath: targetInput, repliesPath }, tem
       engineCommit,
       engineTreeDirty,
       capturedBy: "e2e/fixtures/capture-event-log-replies.mjs",
-      inputSha256: engineInputSha256(parseResult),
+      inputSha256: engineInputSha256(parseResult, name),
       engineSourceSha256: sourceHash,
     },
     ...engine,

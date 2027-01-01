@@ -30,6 +30,50 @@ vi.mock("../helpers", () => ({
 
 afterEach(() => vi.unstubAllGlobals());
 
+it("records the complete dock window and each widening step from the native timeline", async () => {
+  const fixture = await vi.importActual<typeof import("../../fixtures/event-log-data")>("../../fixtures/event-log-data");
+  const parsed = fixture.buildParseResult();
+  const input = fixture.engineInput(parsed);
+  const requests = [
+    ["dock", 76, 91915, [75_000]],
+    ["selectedContext", 404, 89131, [5_000, 30_000, 120_000, 300_000]],
+    ["dockContext", 76, 91915, [5_000, 30_000, 120_000, 300_000]],
+    ["viewportContext", 1098, 92206, [5_000, 30_000, 120_000, 300_000]],
+  ] as const;
+  expect(input).toHaveProperty("timelineWindows", expect.any(Array));
+  const { loadEngineReplays } = await import("../../fixtures/event-log-data");
+  const full = loadEngineReplays(parsed)[fixture.engineInputSha256(parsed)];
+  if (!full) throw new Error("Missing full event-log capture");
+  const { replies } = full;
+  const timeline = replies.timelinePages.flatMap(({ page }) => page.items);
+  const expected = requests.flatMap(([label, eventId, eventRecordId, widths]) => {
+    const inputOrdinal = input.records.findIndex(row => row.eventId === eventId && row.eventRecordId === eventRecordId);
+    const centerMs = input.records[inputOrdinal]?.timestampEpoch;
+    if (centerMs == null) throw new Error(`Missing timed event ${eventRecordId}`);
+    return widths.map(halfWidthMs => {
+      const name = halfWidthMs === widths[widths.length - 1] ? label : `${label}-${halfWidthMs}`;
+      const startMs = centerMs - halfWidthMs;
+      const endMs = centerMs + halfWidthMs;
+      const items = timeline.filter(({ timestampMs }) => timestampMs >= startMs && timestampMs <= endMs);
+      const before = items.filter(({ timestampMs }) => timestampMs < centerMs).length;
+      if (name === "dock") expect(before).toBeGreaterThan(0);
+      expect(items).toContainEqual(expect.objectContaining({
+        timestampMs: centerMs, origin: expect.objectContaining({ inputOrdinal }),
+      }));
+      return {
+        name, centerMs, halfWidthMs, startMs, endMs, limit: 1_000,
+        window: expect.objectContaining({
+          sessionId: replies.sessionId, revision: replies.finalize.revision, startMs, endMs,
+          offset: timeline.filter(({ timestampMs }) => timestampMs < startMs).length,
+          totalItems: timeline.length, windowItems: items.length, windowItemsBeforeCenter: before,
+          items, omittedItems: 0, nextOffset: null,
+        }),
+      };
+    });
+  });
+  expect(replies).toHaveProperty("timelineWindows", expected);
+});
+
 it("withholds the recorded analysis when the final chunk never arrives", async () => {
   const ipc: Record<string, (args: unknown) => unknown> = {};
   vi.stubGlobal("__e2e_ipc_overrides__", ipc);
@@ -50,6 +94,11 @@ it("withholds the recorded analysis when the final chunk never arrives", async (
 
   const { sessionId, appendChunkRecordCounts: chunks } = replies;
   const { offset, limit, page: firstPage } = replies.timelinePages[0];
+  const captured = replies.timelineWindows[0];
+  if (!captured) throw new Error("Missing the recorded dock window");
+  const readWindow = (overrides: Record<string, unknown> = {}) => ipc.evtx_query_analysis_timeline_window({
+    sessionId, startMs: captured.startMs, endMs: captured.endMs, limit: captured.limit, ...overrides,
+  });
   const finalize = () => ipc.evtx_finalize_analysis_session({ sessionId });
   const query = () => ipc.evtx_query_analysis_timeline({ sessionId, offset, limit });
   const diagnose = () => ipc.evtx_diagnose_analysis_session({ sessionId, coverageGaps: replies.diagnoseCoverageGaps });
@@ -70,10 +119,19 @@ it("withholds the recorded analysis when the final chunk never arrives", async (
   append(chunks);
   expect(finalize()).toEqual(replies.finalize);
   expect(query()).toEqual(firstPage);
+  expect(readWindow()).toEqual(captured.window);
+  for (const { startMs, endMs, limit, window } of replies.timelineWindows) {
+    expect(readWindow({ startMs, endMs, limit })).toEqual(window);
+  }
+  for (const changed of [
+    { sessionId: "another-session" }, { startMs: captured.startMs + 1 },
+    { endMs: captured.endMs - 1 }, { limit: captured.limit - 1 },
+  ]) expect(() => readWindow(changed)).toThrow(/evtx_query_analysis_timeline_window/);
   expect(diagnose()).toEqual(replies.diagnosis);
 
   append(chunks.slice(0, -1));
   expect.soft(finalize).toThrow(/evtx_finalize_analysis_session/);
   expect.soft(query).toThrow(/evtx_query_analysis_timeline/);
+  expect.soft(readWindow).toThrow(/evtx_query_analysis_timeline_window/);
   expect.soft(diagnose).toThrow(/evtx_diagnose_analysis_session/);
 });

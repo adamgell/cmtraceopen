@@ -43,6 +43,7 @@ import type {
 import type {
   EventLogAnalysisSessionStatus,
   EventLogAnalysisTimelinePage,
+  EventLogAnalysisTimelineWindow,
 } from "../../src/lib/commands";
 
 const COMPUTER = "CONTOSO-PC01";
@@ -317,23 +318,48 @@ export function buildParseResult(): EvtxParseResult {
   };
 }
 
-/**
- * Exactly what the capture feeds the engine, and what the spec expects the UI to send: the records
- * as appended, the diagnose coverage gaps, and the chunk and page sizes.
- */
-export function engineInput(parseResult: EvtxParseResult) {
+/** Select the same occurrences used by the dock, Details, and the initial viewport. */
+function timelineWindowRequests({ records }: EvtxParseResult) {
+  const dock = records.find(row =>
+    row.channel === CHANNELS.dm.name && row.eventId === 76 && row.eventRecordId === 91915,
+  );
+  const selected = records.find(row =>
+    row.channel === CHANNELS.dm.name && row.eventId === 404 && row.eventRecordId === 89131,
+  );
+  const newest = records[records.length - 1];
+  if (newest?.eventId !== 1098) throw new Error("Unexpected newest Event Logs selection");
+  const centers = [
+    { name: "dock", record: dock },
+    { name: "selectedContext", record: selected },
+    { name: "dockContext", record: dock },
+    { name: "viewportContext", record: newest },
+  ];
+  return centers.flatMap(({ name, record }) => {
+    const centerMs = record?.timestampEpoch;
+    if (centerMs == null || !Number.isSafeInteger(centerMs)) throw new Error(`Missing timed selection for ${name}`);
+    const widths = name === "dock" ? [75_000] : [5_000, 30_000, 120_000, 300_000];
+    return widths.map(halfWidthMs => ({
+      name: halfWidthMs === widths[widths.length - 1] ? name : `${name}-${halfWidthMs}`,
+      centerMs, halfWidthMs, startMs: centerMs - halfWidthMs, endMs: centerMs + halfWidthMs, limit: ENGINE_PAGE_SIZE,
+    }));
+  });
+}
+
+/** Records, coverage gaps and requests sent to the engine for this capture. */
+export function engineInput(parseResult: EvtxParseResult, scope = "full") {
   return {
     records: parseResult.records,
     coverageGaps: parseResult.coverageGaps ?? [],
     chunkRecordLimit: ENGINE_CHUNK_RECORD_LIMIT,
     pageSize: ENGINE_PAGE_SIZE,
     sessionId: ENGINE_SESSION_ID,
+    timelineWindows: scope === "full" ? timelineWindowRequests(parseResult) : [],
   };
 }
 
 /** SHA-256 of the canonical (`JSON.stringify`, fixed key order) engine input. */
-export function engineInputSha256(parseResult: EvtxParseResult): string {
-  return createHash("sha256").update(JSON.stringify(engineInput(parseResult))).digest("hex");
+export function engineInputSha256(parseResult: EvtxParseResult, scope = "full"): string {
+  return createHash("sha256").update(JSON.stringify(engineInput(parseResult, scope))).digest("hex");
 }
 
 /** What the engine saw and answered for one capture; the file is written by the capture script. */
@@ -360,6 +386,7 @@ export interface EngineReplies {
   append: EventLogAnalysisSessionStatus[];
   finalize: EventLogAnalysisSessionStatus;
   timelinePages: { offset: number; limit: number; page: EventLogAnalysisTimelinePage }[];
+  timelineWindows: (ReturnType<typeof timelineWindowRequests>[number] & { window: EventLogAnalysisTimelineWindow })[];
   diagnosis: DiagnosisSummary;
 }
 
@@ -409,7 +436,7 @@ export function loadEngineReplays(parseResult: EvtxParseResult) {
   const replays: Record<string, { records: EvtxRecord[]; replies: EngineReplies }> = {};
   for (const { name, parseResult: scoped, repliesPath } of captureInputs(parseResult)) {
     const replies = JSON.parse(readFileSync(repliesPath, "utf8")) as EngineReplies;
-    const hash = engineInputSha256(scoped);
+    const hash = engineInputSha256(scoped, name);
     if (replies.provenance.inputSha256 !== hash || replies.sessionId !== ENGINE_SESSION_ID) {
       throw new Error(`Stale ${name} engine replies. Regenerate the Event Logs fixtures.`);
     }

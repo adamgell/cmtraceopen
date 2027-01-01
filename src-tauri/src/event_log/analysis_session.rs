@@ -4425,7 +4425,7 @@ mod screenshot_replies {
     const REGENERATE: &str = "regenerate with `node e2e/fixtures/capture-event-log-replies.mjs`";
 
     /// Replays the UI's call sequence over `input`: create, append in chunks, finalize, every
-    /// timeline page, diagnose. Builds the session directly (no Tauri runtime).
+    /// timeline page, requested windows, diagnose. Builds the session directly (no Tauri runtime).
     fn engine_replies_for_input(input: &serde_json::Value) -> serde_json::Value {
         let records: Vec<EvtxRecord> = serde_json::from_value(input["records"].clone()).unwrap();
         let gaps: Vec<EvtxCoverageGap> =
@@ -4459,6 +4459,14 @@ mod screenshot_replies {
                 None => break,
             }
         }
+        let mut windows = input["timelineWindows"].clone();
+        for request in windows.as_array_mut().expect("timeline window requests") {
+            let start_ms = request["startMs"].as_i64().unwrap();
+            let end_ms = request["endMs"].as_i64().unwrap();
+            let limit = u32::try_from(request["limit"].as_u64().unwrap()).unwrap();
+            let window = session.window(start_ms, end_ms, limit).unwrap();
+            request["window"] = serde_json::to_value(window).unwrap();
+        }
         let diagnosis = session
             .diagnosis_snapshot_for_coverage(&gaps)
             .unwrap()
@@ -4472,6 +4480,7 @@ mod screenshot_replies {
             "append": append,
             "finalize": finalize,
             "timelinePages": pages,
+            "timelineWindows": windows,
             "diagnosis": diagnosis,
         })
     }

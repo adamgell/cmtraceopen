@@ -187,6 +187,20 @@ test.describe("event-logs screenshots", () => {
           }
           return captured.page;
         };
+        overrides["evtx_query_analysis_timeline_window"] = (args: {
+          sessionId: string;
+          startMs: number;
+          endMs: number;
+          limit: number;
+        }) => {
+          const command = "evtx_query_analysis_timeline_window";
+          const replies = finalized(command, args);
+          const captured = replies.timelineWindows.find(
+            entry => entry.startMs === args.startMs && entry.endMs === args.endMs && entry.limit === args.limit,
+          );
+          if (!captured) throw stale(command, "the requested timeline window was not recorded");
+          return captured.window;
+        };
         overrides["evtx_diagnose_analysis_session"] = (args: {
           sessionId: string;
           coverageGaps: unknown[];
