@@ -17,3 +17,4 @@ src-tauri/tests/corpus/company_portal/** -text -whitespace
 e2e/fixtures/event-log-engine-replies.json linguist-generated=true
 e2e/fixtures/event-log-engine-input.json linguist-generated=true
 e2e/fixtures/event-log-engine-windows.json text eol=lf
+e2e/fixtures/event-log-engine-linked-windows.json text eol=lf
