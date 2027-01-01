@@ -2125,6 +2125,33 @@ describe("Copy as text", () => {
     expect(ipc).not.toHaveBeenCalled();
   });
 
+  it.each(["stable", "generation", "loading", "time zone"] as const)("rechecks the live source before Full confirmation (%s)", async change => {
+    const records = [recordFor(1), recordFor(2)];
+    seedStore(records);
+    vi.mocked(writeText).mockResolvedValue(undefined);
+    show(positionedPairData(records));
+    const selected = useEvtxCorrelationStore.getState().selectedChainId;
+    expect(selected).not.toBeNull();
+    const generation = useEvtxStore.getState().loadGeneration;
+    const dialog = openChainChoice();
+    const full = within(dialog).getByRole("button", { name: "Full" });
+    await act(async () => {
+      // Confirm before React can reconcile the open dialog with the new store state.
+      if (change === "generation") useEvtxStore.getState().beginSourceOpen().finish();
+      if (change === "loading") useEvtxStore.setState({ isLoading: true });
+      if (change === "time zone") useEvtxStore.setState({ timeZoneMode: "local" });
+      expect(useEvtxStore.getState().loadGeneration).toBe(generation + Number(change === "generation"));
+      expect(useEvtxStore.getState().isLoading).toBe(change === "loading");
+      expect(useEvtxCorrelationStore.getState().selectedChainId).toBe(selected);
+      expect(full).toBeInTheDocument();
+      fireEvent.click(full);
+    });
+    await waitFor(() => expect(dialog).not.toBeInTheDocument());
+    if (change === "stable") {
+      expect(writeText).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/message 1[\s\S]*message 2/));
+    } else expect(writeText).not.toHaveBeenCalled();
+  });
+
   it.each(["chain", "model"])("retires an open privacy choice when the %s changes", async (change) => {
     const data = change === "chain" ? mixedData() : pairData();
     const { update } = show(data);

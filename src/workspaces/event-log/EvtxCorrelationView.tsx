@@ -678,13 +678,15 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
   // failed). It is shown under the plot and is never kept for another chain.
   const [actionMessage, setMessage] = useState<ActionMessage | null>(null);
   const copyRequest = useRef(0);
-  const [copyTrigger, setCopyTrigger] = useState<HTMLElement | null>(null);
+  const loadGeneration = useEvtxStore((s) => s.loadGeneration);
+  const isLoading = useEvtxStore((s) => s.isLoading);
+  const [copyTrigger, setCopyTrigger] = useState<{ element: HTMLElement; loadGeneration: number } | null>(null);
   // A refreshed model can retain the same chain ID while changing its evidence.
   useLayoutEffect(() => {
     setCopyTrigger(null);
   }, [
     chain, selectedChainId, unplacedOpen, model, itemsById, gaps, scan, unplaced,
-    data.scope, data.builtFor, messageSource?.key, data.updating, hasItems, timeZoneMode,
+    data.scope, data.builtFor, messageSource?.key, data.updating, hasItems, timeZoneMode, loadGeneration, isLoading,
   ]);
   // The copied disclosure and timestamps can change without replacing the chain.
   useLayoutEffect(() => {
@@ -922,8 +924,9 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
     setCopyTrigger(null);
     if (!copyTrigger || chain === null || model === null || !hasItems || data.updating) return;
     const current = useEvtxCorrelationStore.getState();
+    const live = useEvtxStore.getState();
     if (current.selectedChainId !== selectedChainId || current.unplacedOpen !== unplacedOpen ||
-        useEvtxStore.getState().timeZoneMode !== timeZoneMode) return;
+        live.isLoading || live.loadGeneration !== copyTrigger.loadGeneration || live.timeZoneMode !== timeZoneMode) return;
     const text = chainCopyText({
       chain,
       itemsById,
@@ -1408,9 +1411,9 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
                     appearance="secondary"
                     size="small"
                     icon={<Copy16Regular />}
-                    disabledFocusable={!canAct}
-                    title={actReason}
-                    onClick={canAct ? (event) => setCopyTrigger(event.currentTarget) : undefined}
+                    disabledFocusable={!canAct || isLoading}
+                    title={isLoading ? "Wait for the update to finish." : actReason}
+                    onClick={canAct && !isLoading ? (event) => setCopyTrigger({ element: event.currentTarget, loadGeneration }) : undefined}
                   >
                     Copy as text
                   </Button>
@@ -1423,7 +1426,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
       </div>
       <ExportPrivacyDialog key="chain-copy" request={canAct && copyTrigger ? {
         title: "Copy chain as text",
-        returnFocusTo: copyTrigger,
+        returnFocusTo: copyTrigger.element,
         onCancel: () => setCopyTrigger(null),
         onConfirm: () => void copyChain(),
       } : null} />
