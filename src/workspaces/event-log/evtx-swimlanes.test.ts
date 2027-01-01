@@ -307,6 +307,19 @@ describe("the ledger of placed and untimed events", () => {
     expect(scene.lanes.map((lane) => [lane.id, lane.records])).toEqual([[String(eventId), [event]]]);
   });
 
+  it("places a recovered UTC dot on the histogram axis and leaves an invalid date untimed", () => {
+    const recovered = rec({ timestampEpoch: null, timestamp: "2026-10-06T10:20:00.0000008Z" });
+    const invalid = rec({ timestampEpoch: null, timestamp: "2026-02-30T10:20:00Z" });
+    const scene = build([invalid, recovered]);
+    expect(scene.axis).toMatchObject({ placed: 1, untimed: 1 });
+    expect.soft(scene.placed).toBe(scene.axis.placed);
+    expect.soft(scene.untimed).toBe(scene.axis.untimed);
+    expect.soft(scene.lanes[0]?.records[0]).toBe(recovered);
+    expect.soft(scene.lanes[0]?.epochs[0]).toBe(T0);
+    expect.soft(describeDot(recovered, "utc", 0)).toContain("2026-10-06 10:20:00.0000008 ·");
+    expect(describeDot(invalid, "utc", 0)).toBe("No usable timestamp");
+  });
+
   it("accounts for every record given: lanes plus untimed", () => {
     const records = [
       ...many("a", 4),
@@ -457,6 +470,28 @@ describe("a lane's dots", () => {
       const lane = build(records).lanes[0];
       expect.soft(lane.records).toEqual([earlier, later]);
       expect.soft(topEventInCell(lane, T0, T0 + 1)).toBe(earlier);
+    }
+  });
+
+  it("selects the earliest recovered nanosecond at equal severity and keeps exact ties stable", () => {
+    const later = rec({ timestampEpoch: null, timestamp: "2026-10-06T10:20:00.123000090Z" });
+    const earlier = rec({ timestampEpoch: null, timestamp: "2026-10-06T10:20:00.123000010Z" });
+    const between = rec({ timestampEpoch: null, timestamp: "2026-10-06T10:20:00.123000019Z" });
+    const equal = rec({ timestampEpoch: null, timestamp: "2026-10-06T11:20:00.12300001+01:00" });
+    const lane = build([later, earlier, between, equal]).lanes[0];
+    expect.soft(lane.records).toEqual([earlier, equal, between, later]);
+    expect.soft(topEventInCell(lane, T0 + 123, T0 + 124)).toBe(earlier);
+  });
+
+  it("ignores ticks from a contradictory instant and preserves equivalent offsets in arrival order", () => {
+    const mismatch = rec({ timestamp: "1999-01-01T00:00:00.0000009Z" });
+    const whole = rec({ timestamp: "2026-10-06T10:20:00.000Z" });
+    const offset = rec({ timestamp: "2026-10-06T11:20:00.0000001+01:00" });
+    const utc = rec({ timestamp: "2026-10-06T10:20:00.0000001Z" });
+    for (const records of [[offset, utc, mismatch], [mismatch, whole, offset, utc]]) {
+      const lane = build(records).lanes[0];
+      expect.soft(lane.records).toEqual(records.length === 3 ? [mismatch, offset, utc] : records);
+      expect.soft(topEventInCell(lane, T0, T0 + 1)).toBe(mismatch);
     }
   });
 

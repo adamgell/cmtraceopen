@@ -1,5 +1,6 @@
 import { describe, expect, expectTypeOf, it, vi } from "vitest";
 import {
+  buildGroupedRows,
   compileFieldQuery,
   countByLevel,
   countScopeReferences,
@@ -992,7 +993,7 @@ describe("source: matches the grid record's source label", () => {
 
 describe("transient criteria in selectVisibleRecords", () => {
   const at = (id: number, timestampEpoch: number | null, overrides: Partial<EvtxRecord> = {}) =>
-    record({ id, eventRecordId: id, timestampEpoch, ...overrides });
+    record({ id, eventRecordId: id, timestampEpoch, ...(timestampEpoch === null ? { timestamp: "" } : {}), ...overrides });
   const base = (records: EvtxRecord[]) => ({
     records,
     selectedChannels: new Set(["Application", "System"]),
@@ -1002,6 +1003,78 @@ describe("transient criteria in selectVisibleRecords", () => {
     ...NO_TRANSIENT,
   });
   const ids = (list: EvtxRecord[]) => list.map((r) => r.id);
+
+  describe("recovered UTC event time", () => {
+    const timestamp = "2026-08-19T00:00:00.000Z";
+    const midnight = Date.parse(timestamp);
+    const rows = [
+      at(101, midnight - 1, { timestamp }),
+      at(102, null, { timestamp }),
+      at(103, null, { timestamp: "2026-02-30T00:00:00Z" }),
+      at(104, null, { originKind: "log", timestamp }),
+    ];
+
+    it("sorts the recovered event after the earlier numeric epoch", () => {
+      expect(ids(sortRecords(rows, "time", "asc"))).toEqual([103, 104, 101, 102]);
+      expect(ids(sortRecords(rows, "time", "desc"))).toEqual([102, 101, 103, 104]);
+    });
+
+    it.each([
+      ["asc", [6, 5, 4, 2, 3, 1]],
+      ["desc", [3, 1, 4, 2, 6, 5]],
+    ] as const)("sorts Windows 100 ns ticks %s and preserves tied input order", (direction, expected) => {
+      const earlier = "2026-08-19T00:00:00.1230001Z";
+      const later = "2026-08-19T00:00:00.1230009Z";
+      const records = [
+        at(3, midnight + 123, { timestamp: later }),
+        at(4, null, { timestamp: earlier }),
+        at(6, null, { originKind: "log", timestamp: later }),
+        at(1, null, { timestamp: later }),
+        at(5, null),
+        at(2, midnight + 123, { timestamp: earlier }),
+      ];
+      expect(ids(sortRecords(records, "time", direction))).toEqual(expected);
+    });
+
+    it.each([
+      ["asc", [4, 2, 5, 6, 1, 3]],
+      ["desc", [1, 3, 4, 2, 5, 6]],
+    ] as const)("ignores unsupported fractional ticks at numeric epoch zero (%s)", (direction, expected) => {
+      const records = [
+        at(4, 0, { timestamp: "2026-08-19T00:00:00.1234567Z" }),
+        at(1, 0, { timestamp: "1970-01-01T01:00:00.0000001+01:00" }),
+        at(2, 0, { timestamp: "1970-01-01T00:00:00.000Z" }),
+        at(5, 0, { timestamp: "invalid.0000008Z" }),
+        at(3, null, { timestamp: "1970-01-01T00:00:00.0000001Z" }),
+        at(6, 0, { timestamp: "1970-01-01T00:00:00.0000009-00:00" }),
+      ];
+      expect(ids(sortRecords(records, "time", direction))).toEqual(expected);
+    });
+
+    it("bounds timestamp reads when sorting 64 recovered Windows times within one millisecond", () => {
+      let reads = 0;
+      const records = Array.from({ length: 64 }, (_, i) => {
+        const tick = (i * 37) % 64;
+        const iso = `2026-08-19T00:00:00.123${String(tick).padStart(4, "0")}Z`;
+        return { ...at(tick + 1, null), get timestamp() { reads += 1; return iso; } };
+      });
+      const sorted = sortRecords(records, "time", "asc");
+      expect(reads).toBeLessThanOrEqual(2 * records.length);
+      expect(ids(sorted)).toEqual(Array.from({ length: records.length }, (_, i) => i + 1));
+    });
+
+    it("groups the recovered event under its displayed UTC date", () => {
+      const groups = buildGroupedRows(rows, ["day"], new Set(), "utc");
+      expect(groups.flatMap(row => row.kind === "group" ? [[row.label, row.count]] : []))
+        .toEqual([["2026-08-18", 1], ["2026-08-19", 1], ["(no absolute date)", 2]]);
+    });
+
+    it("includes the recovered event exactly at the saved window boundary", () => {
+      const nowEpoch = midnight + 3_600_000;
+      expect(ids(selectVisibleRecords({ ...base(rows), timeWindow: "1h", nowEpoch }))).toEqual([102]);
+      expect(selectVisibleRecords({ ...base(rows), timeWindow: "1h", nowEpoch: nowEpoch + 1 })).toEqual([]);
+    });
+  });
 
   describe("the time range", () => {
     const records = [at(1, 99), at(2, 100), at(3, 200), at(4, 299), at(5, 300), at(6, 301)];
@@ -1188,6 +1261,9 @@ describe("transient criteria in selectVisibleRecords", () => {
           }
         }
         const timed = Array.from({ length: 500 }, (_, i) => at(100 + i, 150));
+        const recovered = at(4, null, { timestamp: "1970-01-01T00:00:00.150Z" });
+        expect(isWithinTimeRange(recovered, { startMs: 100, endMs: 200 })).toBe(true);
+        timed.push(recovered);
         const untimed = [at(1, null), at(2, Number.NaN), at(3, Infinity)];
         const channels = new CountingChannels(["Application", "System"]);
         const count = countHiddenForWantOfTimestamp({

@@ -6,7 +6,7 @@
  * testable without a React or Tauri runtime.
  */
 import type { EvtxFilterRecord } from "./types";
-import { formatEventTime, type EvtxTimeZoneMode } from "./evtx-time";
+import { formatEventTime, submittedEventTime, type EvtxTimeZoneMode } from "./evtx-time";
 
 /**
  * A column whose meaning is fixed by the event schema.
@@ -408,11 +408,11 @@ function fixedColumnValue(
   switch (id) {
     case "level":
       return record.level;
-    case "timestamp":
-      if (record.timestampEpoch === null) {
-        return record.originKind === "log" ? record.timestamp ?? "" : "";
-      }
-      return formatEventTime(record.timestampEpoch, timeZone, record.timestamp);
+    case "timestamp": {
+      const at = submittedEventTime(record);
+      if (at === null) return record.originKind === "log" ? record.timestamp ?? "" : "";
+      return formatEventTime(at, timeZone, record.timestamp);
+    }
     case "eventId":
       return record.originKind === "log" || record.eventIdMissing ? "" : String(record.eventId);
     case "recordId":

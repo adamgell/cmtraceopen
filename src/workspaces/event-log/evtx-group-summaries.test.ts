@@ -13,7 +13,7 @@ import {
 } from "./evtx-group-summaries";
 import type { ChannelReadRecord } from "./evtx-store";
 import { formatCoverageGap } from "./evtx-coverage";
-import { buildGroupedRows } from "./evtx-filter";
+import { buildGroupedRows, sortRecords } from "./evtx-filter";
 import type { EvtxLevel, EvtxRecord } from "./types";
 
 const HOUR = 60 * 60 * 1000;
@@ -292,6 +292,24 @@ describe("buildGroupSummaries: typical message and last seen", () => {
 });
 
 describe("buildGroupSummaries: recent items", () => {
+  it("keeps Table input order across the eight-item cutoff for equal instants", () => {
+    const ids = [42, 3, 68, 17, 35, 72, 11, 8, 99];
+    const stamps = [
+      "2026-10-06T01:00:00.1230001Z",
+      "2026-10-06T02:00:00.12300010+01:00",
+      "2026-10-05T21:00:00.123000100-04:00",
+    ];
+    const records = ids.map((id, i) => rec({
+      id, eventRecordId: id, timestampEpoch: i % 2 === 0 ? DAY_START + HOUR + 123 : null,
+      timestamp: requireValue(stamps[i % stamps.length]), message: i === 0 ? "Zulu" : i === 8 ? "Alpha" : "",
+    }));
+    expect(sortRecords(records, "time", "desc").map(row => row.id)).toEqual(ids);
+    const [group] = buildGroupSummaries(input({ records })).summaries;
+    expect(group.count).toBe(9);
+    expect(group.typicalMessage).toBe("Alpha");
+    expect(group.recent.map(row => row.id)).toEqual([42, 3, 68, 17, 35, 72, 11, 8]);
+  });
+
   it(`keeps the ${GROUP_RECENT_ITEMS} most recent records, newest first`, () => {
     const records = Array.from({ length: 12 }, (_, i) => rec({ at: DAY_START + i * HOUR }));
     const [summary] = buildGroupSummaries(input({ records })).summaries;
@@ -300,6 +318,40 @@ describe("buildGroupSummaries: recent items", () => {
     expect(summary.recent.map((record) => record.timestampEpoch)).toEqual(
       Array.from({ length: GROUP_RECENT_ITEMS }, (_, i) => DAY_START + (11 - i) * HOUR),
     );
+  });
+
+  it.each(["eventId", "day"] as const)("bounds UTC recovery work per summary build and keeps the newest original records (%s)", field => {
+    let reads = 0;
+    const ordered = Array.from({ length: 64 }, (_, i) => {
+      const iso = field === "day"
+        ? `2026-10-06T00:00:00.000${String(i).padStart(4, "0")}Z`
+        : new Date(DAY_START + i * 1000).toISOString();
+      return { ...rec({ timestampEpoch: null }), get timestamp() { reads += 1; return iso; } };
+    });
+    const records = ordered.map((_, i) => requireValue(ordered[(i * 37) % ordered.length]));
+    const source = input({ records, field, sourceMode: "files", timeWindow: "all" });
+    reads = 0;
+    const [group] = buildGroupSummaries(source).summaries;
+    expect(group.recent).toHaveLength(GROUP_RECENT_ITEMS);
+    group.recent.forEach((record, i) => expect(record).toBe(ordered[ordered.length - 1 - i]));
+    expect(reads).toBeLessThanOrEqual(5 * records.length);
+  });
+
+  it("includes a Windows UTC timestamp without an epoch in the newest eight and the trend", () => {
+    const older = Array.from({ length: GROUP_RECENT_ITEMS }, (_, i) => rec({ at: DAY_START + i * HOUR }));
+    const newest = rec({ timestampEpoch: null, timestamp: new Date(NOW).toISOString() });
+    const records = [...older, newest, rec({ timestampEpoch: null }),
+      rec({ timestampEpoch: null, timestamp: "2026-10-07T01:00:00-00:00" }),
+      rec({ originKind: "log", timestampEpoch: null, timestamp: "2026-10-07T02:00:00Z" })];
+    const { span, summaries } = buildGroupSummaries(input({ records, sourceMode: "files", timeWindow: "all" }));
+    const [group] = summaries;
+    expect.soft(span).toEqual({ startMs: DAY_START, endMs: NOW });
+    expect.soft(group.recent).toEqual([newest, ...older.slice(1).reverse()]);
+    expect.soft(group.lastSeenMs).toBe(NOW);
+    expect.soft(group.count).toBe(older.length + 3);
+    expect.soft(group.unplaced).toBe(2);
+    expect.soft(group.trend[GROUP_TREND_BINS - 1]).toBe(1);
+    expect(group.trend.reduce<number>((sum, bin) => sum + (bin ?? 0), 0)).toBe(older.length + 1);
   });
 
   it("puts records without a timestamp after every timed one", () => {

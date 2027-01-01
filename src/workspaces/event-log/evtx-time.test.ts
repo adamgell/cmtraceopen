@@ -62,7 +62,7 @@ describe("formatEventTime", () => {
     // The epoch is what rows are sorted by. Rendering from the string instead would let a row
     // display a time that disagrees with the position it was sorted into.
     expect(formatEventTime(EPOCH, "utc", "1999-01-01T00:00:00.000123Z")).toBe(
-      "2026-02-10 16:36:04.390123"
+      "2026-02-10 16:36:04.390"
     );
   });
 

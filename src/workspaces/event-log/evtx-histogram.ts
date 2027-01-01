@@ -18,13 +18,14 @@
  *   (the labels, not the counts, shift by a DST jump). A bucket of a day or more steps by calendar
  *   days, so on a DST change it lasts 23 or 25 hours.
  */
-import { hasUsableTimestamp, isEventRecord, type EvtxTimeRange } from "./evtx-filter";
+import { isEventRecord, type EvtxTimeRange } from "./evtx-filter";
 import { formatCount } from "./evtx-insights-data";
 import {
   eventDateKey,
   formatClock,
   formatDayClock,
   formatTimeRange,
+  submittedEventTime,
   timeRangeNeedsYear,
   timeRangeZoneSuffix,
   type EvtxTimeZoneMode,
@@ -321,11 +322,11 @@ export function buildHistogram(
   let untimed = 0;
   for (const record of records) {
     if (!isEventRecord(record)) continue;
-    if (!hasUsableTimestamp(record)) {
+    const at = submittedEventTime(record);
+    if (at === null) {
       untimed += 1;
       continue;
     }
-    const at = record.timestampEpoch;
     if (at < minMs) minMs = at;
     if (at > maxMs) maxMs = at;
   }
@@ -348,8 +349,9 @@ export function buildHistogram(
   const flat = new Uint32Array(count * stride);
   const slotOf = new Map<EvtxLevel, number>(HISTOGRAM_STACK_ORDER.map((level, slot) => [level, slot]));
   for (const record of records) {
-    if (!isEventRecord(record) || !hasUsableTimestamp(record)) continue;
-    const at = record.timestampEpoch;
+    if (!isEventRecord(record)) continue;
+    const at = submittedEventTime(record);
+    if (at === null) continue;
     let low = 0;
     let high = count - 1;
     while (low < high) {
