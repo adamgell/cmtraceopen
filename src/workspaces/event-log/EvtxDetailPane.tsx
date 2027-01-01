@@ -97,6 +97,7 @@ interface EvtxDetailPaneProps {
   observedProcessIds?: ReadonlyMap<number, number>;
   /** Published analysis session for these submitted records. */
   contextStatus?: DetailContextStatus | null;
+  contextUpdating?: boolean;
 }
 
 const NO_RECORDS: readonly EvtxRecord[] = [];
@@ -125,6 +126,7 @@ export function EvtxDetailPane({
   disputedOrdinals,
   observedProcessIds,
   contextStatus = null,
+  contextUpdating = false,
 }: EvtxDetailPaneProps) {
   const markersByFile = useMarkerStore((s) => s.markersByFile);
   const records = useEvtxStore((s) => s.records);
@@ -725,6 +727,7 @@ export function EvtxDetailPane({
 
             <EvtxDetailContext
               status={contextStatus}
+              updating={contextUpdating}
               loaded={records}
               submitted={submittedRecords}
               disputedOrdinals={disputedOrdinals}

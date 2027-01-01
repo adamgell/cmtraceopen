@@ -606,8 +606,9 @@ export function EventLogWorkspace() {
     (dockRecord !== null && submittedEventTime(dockRecord) !== null);
   const needsCorrelation = needItems || (visibleRailTab === "insights" && linkAnalysis !== null &&
     linkAnalysis.status.totalEdges > 0);
+  const needsScope = needsCorrelation || visibleRailTab === "details";
   const linkScope = useMemo(() => {
-    if (!needsCorrelation || !linkAnalysis) return null;
+    if (!needsScope || !linkAnalysis) return null;
     const { snapshot, visibleCount } = linkAnalysis;
     const loadedCount = records.length === snapshot.records.length ? visibleCount : countWindowsEvents(records, sourceMode);
     const loadedTextCount = records.length - loadedCount;
@@ -629,7 +630,7 @@ export function EventLogWorkspace() {
       ...(openLogsSourceClipped ? { openLogsSourceClipped: true as const } : {}),
       ...(textLogsTimeClipped ? { textLogsTimeClipped: true as const } : {}),
     };
-  }, [linkAnalysis, records, needsCorrelation, sourceMode, contextRecords, openLogsSourceClipped, openLogsTimeClipped]);
+  }, [linkAnalysis, records, needsScope, sourceMode, contextRecords, openLogsSourceClipped, openLogsTimeClipped]);
   const correlationPending = timelinePending || isLoading || logStoreLoading || (analysis !== null && !currentAnalysis);
   const correlationError = analysisError ?? (currentAnalysis && !linkAnalysis
     ? "The analysis reply does not match this session or its inputs." : null);
@@ -723,10 +724,10 @@ export function EventLogWorkspace() {
   }, [currentAnalysis, firstPageClaims, rememberLinkConflicts]);
   const detailLinkDemand = useMemo(() => linkAnalysis && ({
     request: requestDetailLinks, observeWindow: observeTimelinePage, key: sessionKeyOf(linkAnalysis.status),
-    submitted: linkAnalysis.snapshot.records, preview: linkAnalysis.page.items,
+    submitted: linkAnalysis.snapshot.records, preview: linkAnalysis.page.items, scope: linkScope,
     edgePreview: linkAnalysis.page.edgesPreview.length === linkAnalysis.status.totalEdges
       ? linkAnalysis.page.edgesPreview : undefined,
-  }), [linkAnalysis, requestDetailLinks, observeTimelinePage]);
+  }), [linkAnalysis, linkScope, requestDetailLinks, observeTimelinePage]);
   const currentPageDisputes = pageDisputes?.status === currentAnalysis?.status ? pageDisputes : undefined;
   const currentPageOrdinals = currentPageDisputes?.ordinals;
   const currentPageProcessIds = currentPageDisputes?.processIds;

@@ -24,6 +24,7 @@ import {
   renderCapNotice,
   scanNotice,
   scopeDisclosure,
+  textExclusionDisclosure,
   unresolvedNotice,
   whyHeading,
   whyStatement,
@@ -1123,6 +1124,7 @@ describe("no string claims an entry is unplaced without proof", () => {
     "renderCapNotice",
     "scanNotice",
     "scopeDisclosure",
+    "textExclusionDisclosure",
     "unresolvedNotice",
     "whyHeading",
     "whyStatement",
@@ -1192,6 +1194,10 @@ describe("no string claims an entry is unplaced without proof", () => {
   function everyString(chain: CorrelationChain, read: TimelineItem[], evidence: UnplacedEvidence): string[] {
     const itemsById = mapOf(read);
     const narrowed = scopeDisclosure({ visibleCount: 2, loadedCount: 10, textLogCount: 3 });
+    const exclusions = requireFixture(textExclusionDisclosure({
+      visibleCount: 2, loadedCount: 2, textLogCount: 1, textLogsScoped: true,
+      archivedTextScoped: true, openLogsSourceClipped: true, textLogsTimeClipped: true,
+    }));
     const incomplete = { edgeInputComplete: false, unloadedEdgeCount: 9 };
     const view = { edgeInputComplete: true, narrowed: false, gaps: classifyCoverageGaps([], 0) };
     const plot = buildChainPlot({ chain, itemsById, ...view });
@@ -1251,6 +1257,8 @@ describe("no string claims an entry is unplaced without proof", () => {
       SCOPE_NOT_KNOWN_NOTICE,
       scopeDisclosure(null)?.strengthNote ?? "",
       narrowed?.textLogNote ?? "",
+      exclusions.strengthNote,
+      requireFixture(exclusions.textLogNote),
       keyKindLabel("activityId"),
       keyHeader(chain.keys)?.shortValue ?? "",
       ...plot.members.flatMap((marker) => [marker.entry, marker.pinLabel ?? ""]),

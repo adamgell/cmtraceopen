@@ -1,16 +1,17 @@
 import { createContext, useContext, useEffect, useMemo, type CSSProperties } from "react";
 import { Link, tokens } from "@fluentui/react-components";
 import { ArrowRight12Regular, Link12Regular } from "@fluentui/react-icons";
-import type { LoadedCorrelationWindow, PublishedWindowStatus } from "./evtx-correlation-window";
+import { DETAIL_CONTEXT_ROW_CAP, type LoadedCorrelationWindow, type PublishedWindowStatus } from "./evtx-correlation-window";
 import { useUiStore } from "../../stores/ui-store";
 import { correlationSizes } from "./EvtxCorrelationLanes";
 import { EvtxKindChip } from "./EvtxKindChip";
-import { scopeDisclosure } from "./evtx-correlation-copy";
+import { scopeDisclosure, textExclusionDisclosure, type ScopeDisclosureInput } from "./evtx-correlation-copy";
 import { sessionKeyOf } from "./evtx-correlation-load";
 import { openCorrelationView, useEvtxCorrelationStore } from "./evtx-correlation-store";
 import {
   bindDetailContext,
   citedLinkClaims,
+  detailLinkEvidenceComplete,
   detailLinkTargets,
   detailLinks,
   DETAIL_CONTEXT_HALF_WIDTH_MS,
@@ -33,6 +34,7 @@ export const DetailLinkDemand = createContext<{
   request: (selectedId: string, peers: ReadonlySet<string>) => (() => void) | undefined;
   key: string | null;
   submitted: readonly EvtxRecord[];
+  scope: ScopeDisclosureInput | null;
   preview: readonly TimelineItem[];
   edgePreview?: readonly TimelineCorrelationEdge[];
 } | null>(null);
@@ -41,6 +43,7 @@ export type DetailContextStatus = PublishedWindowStatus;
 
 interface EvtxDetailContextProps {
   status: DetailContextStatus | null;
+  updating?: boolean;
   loaded: readonly EvtxRecord[];
   submitted: readonly EvtxRecord[];
   disputedOrdinals?: ReadonlySet<number>;
@@ -60,6 +63,19 @@ function relativeTime(ms: number): string {
   return Math.abs(ms) < 1_000 ? `${sign}${ms} ms` : `${sign}${ms / 1_000} s`;
 }
 
+function readLimitNotice(window: LoadedCorrelationWindow): string | null {
+  const { halfWidthMs, windowItems, omittedItems, complete, stoppedBy } = window;
+  if (stoppedBy === null || windowItems === null || omittedItems === null) return null;
+  const width = halfWidthMs >= 60_000 ? `${halfWidthMs / 60_000} min` : `${halfWidthMs / 1_000} s`;
+  const retained = complete && omittedItems === 0;
+  const reason = stoppedBy === "callLimit" ? "Request limit reached."
+    : stoppedBy === "budget" ? "Data limit reached."
+    : retained ? "Wider read failed." : "Read failed.";
+  if (retained) return `Read all entries within ±${width}. ${reason}`;
+  if (omittedItems === 0) return `Window ±${width}. ${reason}`;
+  return `${omittedItems} ${omittedItems === 1 ? "entry" : "entries"} unread within ±${width}. ${reason}`;
+}
+
 export function useWindowLinks(
   context: Parameters<typeof detailLinkTargets>[0],
   window: Parameters<typeof detailLinkTargets>[1],
@@ -69,7 +85,8 @@ export function useWindowLinks(
   observedProcessIds?: ReadonlyMap<number, number>,
 ) {
   const demand = useContext(DetailLinkDemand);
-  const preview = demand && demand.key === window?.sessionKey && demand.submitted === submitted ? demand.preview : undefined;
+  const currentDemand = demand && demand.key === window?.sessionKey && demand.submitted === submitted ? demand : null;
+  const preview = currentDemand?.preview;
   const observeWindow = context && preview ? demand?.observeWindow : undefined;
   useEffect(() => {
     if (window?.items.length && window.windowItems !== null) observeWindow?.(window);
@@ -94,12 +111,24 @@ export function useWindowLinks(
     const verifiedRows = preview && edges?.length !== 0 ? targets?.verifiedRows : undefined;
     if (conflicts.size || fields || verifiedRows?.size) correlation.rememberLinkConflicts?.(conflicts, fields, verifiedRows);
   }, [conflicts, correlation, preview, targets, edges]);
-  const disclosure = links.size > 0 ? scopeDisclosure(correlation.scope) : null;
-  return { targets, requestLinks: demand?.request, links, conflicts, disclosure };
+  const scope = currentDemand?.scope;
+  // A failed lookup can leave older detail on screen alongside counts for this window.
+  const lookupFailed = correlation.stage === "edgesOnly" && correlation.error !== null &&
+    currentDemand !== null && counts?.builtFor === currentDemand.key && !counts.updating;
+  const currentSelection = targets?.selected && targets.verifiedRows.has(targets.selected) &&
+    (!correlation.updating || lookupFailed) && !counts?.updating;
+  const disclosure = links.size > 0 ? scopeDisclosure(correlation.scope)
+    : currentSelection && scope && scope.visibleCount !== null ? textExclusionDisclosure(scope) : null;
+  const linksIncomplete = currentSelection && targets?.selectedId != null && currentDemand !== null &&
+    (lookupFailed || (correlation.stage === "ready" && correlation.builtFor === currentDemand.key &&
+      correlation.inputRecords === currentDemand.submitted &&
+      (!detailLinkEvidenceComplete(correlation) || correlation.gaps.originIds.has(targets.selectedId) ||
+        [...targets.peers.keys()].some(id => correlation.gaps.originIds.has(id)))));
+  return { targets, requestLinks: demand?.request, links, conflicts, disclosure, linksIncomplete };
 }
 
 export function EvtxDetailContext({
-  status, loaded, submitted, disputedOrdinals, observedProcessIds, selection, headingStyle,
+  status, updating = false, loaded, submitted, disputedOrdinals, observedProcessIds, selection, headingStyle,
 }: EvtxDetailContextProps) {
   const visible = useEvtxLayoutStore((s) => s.panels.insights && s.railTab === "details");
   const text = useRailTextColors();
@@ -111,12 +140,13 @@ export function EvtxDetailContext({
     () => visible && ((status === null && submitted.length === 0) || submitted.includes(selection)),
     [visible, status, submitted, selection],
   );
-  const active = showContext && status !== null && centerMs !== null;
-  const { window } = useEvtxCorrelationWindow({
+  const active = showContext && !updating && status !== null && centerMs !== null;
+  const { window: lastWindow, reading } = useEvtxCorrelationWindow({
     status, centerMs, active, halfWidthMs: DETAIL_CONTEXT_HALF_WIDTH_MS,
     expectedTotalItems: status?.totalItems,
     widening: { ...widening, selection },
   });
+  const window = reading ? null : lastWindow;
   const key = sessionKeyOf(status);
   const context = useMemo(
     () => active ? bindDetailContext(
@@ -124,7 +154,7 @@ export function EvtxDetailContext({
     ) : null,
     [active, window, key, loaded, submitted, selection, disputedOrdinals, observedProcessIds],
   );
-  const { links, targets, requestLinks, disclosure } = useWindowLinks(
+  const { links, targets, requestLinks, disclosure, linksIncomplete } = useWindowLinks(
     context, active ? window : null, loaded, submitted, disputedOrdinals, observedProcessIds,
   );
   useEffect(() => {
@@ -136,6 +166,7 @@ export function EvtxDetailContext({
   const offsetChanges = context?.rows.some((row) => timeZoneLabel(timeZoneMode, row.timestampMs) !== zone);
   let notice: string | null = null;
   if (centerMs === null) notice = "This record has no usable timestamp and cannot be placed on the timeline.";
+  else if (updating) notice = "Updating event analysis…";
   else if (status === null) notice = "Event analysis is currently unavailable.";
   else if (!context) notice = "Reading context…";
   else if (window?.error) {
@@ -144,9 +175,12 @@ export function EvtxDetailContext({
       : "Could not read context.";
   } else if (!context.nearestProven) notice = "Partial context. Closer entries may be missing.";
   else if (context.rows.length === 0) notice = "No timeline entries in this interval.";
+  else if (context.rows.length === DETAIL_CONTEXT_ROW_CAP) notice = `Showing the nearest ${DETAIL_CONTEXT_ROW_CAP} entries.`;
 
+  const readLimit = context && window ? readLimitNotice(window) : null;
+  const busy = (updating && centerMs !== null) || (active && !context);
   return (
-    <section aria-label={heading} style={{ flexShrink: 0, minWidth: 0, color: text.primary }}>
+    <section aria-label={heading} aria-busy={busy || undefined} style={{ flexShrink: 0, minWidth: 0, color: text.primary }}>
       <div style={{ display: "flex", alignItems: "baseline", flexWrap: "wrap", columnGap: "6px" }}>
         <div style={headingStyle}>{heading}</div>
         {zone !== null && (
@@ -156,9 +190,11 @@ export function EvtxDetailContext({
         )}
       </div>
       {notice && <div style={{ color: text.secondary }}>{notice}</div>}
+      {readLimit && <div style={{ color: text.secondary }}>{readLimit}</div>}
       {context && context.rows.length > 0 && context.selected === null && (
         <div style={{ color: text.secondary }}>The selected record could not be identified in this window.</div>
       )}
+      {linksIncomplete && <div style={{ color: text.secondary }}>Link information is incomplete. Nearby entries are shown by time.</div>}
       {disclosure && <div style={{ color: text.secondary }}>{disclosure.strengthNote}</div>}
       {disclosure?.textLogNote && <div style={{ color: text.secondary }}>{disclosure.textLogNote}</div>}
       {context && centerMs !== null && context.rows.length > 0 && (
