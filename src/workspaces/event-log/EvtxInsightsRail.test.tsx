@@ -546,6 +546,27 @@ describe("EvtxInsightsRail", () => {
       expect(details).not.toHaveTextContent(/Exact match|Candidate identity|Not linked/);
     });
 
+    it.each([
+      ["updating", /^Updating correlation/],
+      ["empty", /^No linked events/],
+      ["unresolved", /^No exact or candidate links/],
+    ] as const)("leaves Chains summaries to the active Correlation view (%s)", (mode, text) => {
+      useEvtxLayoutStore.setState({ activeView: "table" });
+      const edges = mode === "unresolved" ? fixtureEdges("group3") : [];
+      const items = edges.length ? idsOf(edges).map(id => eventItem(numberOf(id), T0 + numberOf(id) * 1_000))
+        : [eventItem(1, T0)];
+      const scope = { visibleCount: items.length, loadedCount: items.length, visibleTextCount: 0, textLogCount: 0 };
+      const panel = show({ items, edges, scope, updating: mode === "updating" }, mode !== "updating");
+      expect(panel.getByRole("status")).toHaveTextContent(text);
+
+      act(() => useEvtxLayoutStore.setState({ activeView: "correlation" }));
+      const summary = panel.getByText(text);
+      expect(summary).toBeVisible();
+      expect(isInaccessible(summary)).toBe(false);
+      expect(panel.queryByRole("status")).toBeNull();
+      expect(summary.closest('[aria-live]:not([aria-live="off"]), [role="status"], [role="alert"], [role="log"], output')).toBeNull();
+    });
+
     it("omits the strength legend when the ready model has no chains", () => {
       const panel = show({ items: [eventItem(1, T0)], edges: [] });
       expect(panel.getByRole("status")).toHaveTextContent(/No linked events|No chains were found/);
@@ -652,7 +673,9 @@ describe("EvtxInsightsRail", () => {
       },
     );
 
-    it.each(["record", "entry"] as const)("scopes a text-only chain by submitted position (%s)", (kind) => {
+    it.each([
+      ["record", "grouped"], ["entry", "grouped"], ["entry", "correlation"],
+    ] as const)("scopes a text-only chain by submitted position (%s, %s)", (kind, activeView) => {
       const file = "agent.log";
       const original = (n: number) => ({ ...recordFor(n), originKind: "log" as const, eventId: 0,
         provider: "", computer: "", channel: file, sourceLabel: file });
@@ -672,14 +695,14 @@ describe("EvtxInsightsRail", () => {
       const chains = railChainsFor(data, true, { missing: false, filtered: false }, null);
       useEvtxStore.setState({ sourceMode: "files", records: [...inputRecords].reverse(),
         selectedChannels: new Set([file]), timeWindow: "all" });
-      useEvtxLayoutStore.setState({ activeView: "grouped", railTab: "chains" });
+      useEvtxLayoutStore.setState({ activeView, railTab: "chains" });
       render(<EvtxInsightsRail summary={null} records={inputRecords} chains={chains} />);
       const card = within(screen.getByRole("article"));
       fireEvent.click(card.getByRole("button", { name: "Show in table: agent.log · line 7 · message 7" }));
       const applied = useEvtxStore.getState().recordScope;
       if (kind === "entry") {
         expect(applied).toBeNull();
-        expect(useEvtxLayoutStore.getState().activeView).toBe("grouped");
+        expect(useEvtxLayoutStore.getState().activeView).toBe(activeView);
         const alert = card.getByRole("alert");
         expect(alert).toHaveTextContent("2 entries of this chain could not be matched to a record.");
         expect(alert).not.toHaveTextContent(/not loaded/i);
@@ -1318,6 +1341,30 @@ describe("EvtxInsightsRail", () => {
       expect(screen.queryByText(/^\d+ of 2$/)).toBeNull();
       expect(screen.queryByRole("status")).toBeNull();
       expect(within(panel).getByRole("article")).toBeVisible();
+    });
+
+    it("leaves the shared build error announcement to the active Correlation view", async () => {
+      const { UNAVAILABLE_CORRELATION } = await import("./useEvtxCorrelation");
+      const { data } = pairRail();
+      const retry = vi.fn();
+      const failed = { ...UNAVAILABLE_CORRELATION, stage: "pending" as const, error: "Build failed", retry };
+      const chains = railChainsFor(failed, false, { missing: false, filtered: false }, null);
+      useEvtxLayoutStore.setState({ activeView: "table" });
+      render(<EvtxInsightsRail summary={null} records={data.inputRecords} chains={chains} />);
+      const panel = within(screen.getByRole("tabpanel", { name: /^Chains/ }));
+      const message = "Correlation could not be built: Build failed";
+      expect(panel.getByRole("alert")).toHaveTextContent(message);
+
+      act(() => useEvtxLayoutStore.setState({ activeView: "correlation" }));
+      const error = panel.getByText(message);
+      expect(error).toBeVisible();
+      expect(isInaccessible(error)).toBe(false);
+      expect(panel.queryByRole("alert")).toBeNull();
+      expect(error.closest('[aria-live]:not([aria-live="off"]), [role="status"], [role="alert"], [role="log"], output')).toBeNull();
+      const button = panel.getByRole("button", { name: "Retry" });
+      expect(button).toBeVisible();
+      fireEvent.click(button);
+      expect(retry).toHaveBeenCalledTimes(1);
     });
 
     it.each(["build", "read", "budget", "stale"] as const)("offers Chains Retry only for a current interruption (%s)", async (mode) => {

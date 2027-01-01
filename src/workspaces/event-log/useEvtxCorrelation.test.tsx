@@ -3306,7 +3306,7 @@ describe("a session that changes", () => {
     const chains = railChainsFor(data, true, { missing: false, filtered: false }, null);
     expect.soft(chains.count).toBe(count === 1 ? null : count === 2 ? 1 : 0);
     if (count === 2) return;
-    render(<EvtxRailChains chains={chains} selectedRecord={null} canReviewUnplaced={false} />);
+    render(<EvtxRailChains chains={chains} announceSharedUpdates selectedRecord={null} canReviewUnplaced={false} />);
     const status = screen.getByRole("status");
     if (count === 0) {
       expect.soft(chains.notices).toEqual([]);

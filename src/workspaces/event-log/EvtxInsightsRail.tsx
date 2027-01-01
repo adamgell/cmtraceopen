@@ -135,7 +135,7 @@ export function EvtxInsightsRail({
   const railTab = useEvtxLayoutStore((s) => s.railTab);
   const setRailTab = useEvtxLayoutStore((s) => s.setRailTab);
   const railVisible = useEvtxLayoutStore((s) => s.panels.insights);
-  const correlationActive = useEvtxLayoutStore((s) => s.activeView === "correlation");
+  const announceSharedUpdates = useEvtxLayoutStore((s) => s.activeView !== "correlation");
   const storeRecords = useEvtxStore((s) => s.records);
   const selectedRecordId = useEvtxStore((s) => s.selectedRecordId);
   const selectedRecord = useMemo(
@@ -392,7 +392,7 @@ export function EvtxInsightsRail({
       </div>
       {lookup && (
         <div style={{ color: railText.secondary, padding: "12px 12px 0", overflowWrap: "anywhere" }}>
-          <span role={correlationActive ? undefined : "status"}>Looking up timeline origins...</span>{" "}
+          <span role={announceSharedUpdates ? "status" : undefined}>Looking up timeline origins...</span>{" "}
           {lookup.progress !== null && (
             <span style={{ fontFamily: tokens.fontFamilyNumeric, fontVariantNumeric: "tabular-nums" }}>
               {lookup.progress.checkedIds.toLocaleString()} of {lookup.progress.totalIds.toLocaleString()}
@@ -424,6 +424,7 @@ export function EvtxInsightsRail({
           )}
           <EvtxRailChains
             chains={chains}
+            announceSharedUpdates={announceSharedUpdates}
             selectedRecord={selectedRecord ?? null}
             disputedOrdinals={data?.inputRecords === records ? disputedOrdinals : undefined}
             canReviewUnplaced={!updating && !error && !data?.updating && !reviewBlocked}
