@@ -2332,7 +2332,8 @@ describe("EventLogWorkspace status summary", () => {
       expect(chains.getByText("Some event data may be missing. Check coverage in Insights.")).toBeVisible();
       expect(chains.getByText(mode === "event filter"
         ? "Links and strengths are computed over the 1 event visible. Events outside the view can make an Exact link ambiguous."
-        : "Correlation is limited to the current filters.")).toBeVisible();
+        : "Text log entries were limited to the active time range.")).toBeVisible();
+      expect(chains.queryByText("Correlation is limited to the current filters.")).toBeNull();
     });
 
     it("summarizes two linked pairs as one candidate chain in Insights and opens the current analysis", async () => {
@@ -2523,6 +2524,117 @@ describe("EventLogWorkspace status summary", () => {
       expect(table.edges).toHaveBeenCalledTimes(1);
       expect(table.origins).not.toHaveBeenCalled();
       expect(table.timeline).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["open", 0], ["open", 1], ["archive", 0], ["within range", 1],
+    ] as const)("discloses text-only clipping in Correlation and its copy (%s, %i retained open lines)", async (mode, count) => {
+      const first = recordFor(1);
+      const second = recordFor(2);
+      const records = [first, second];
+      const endMs = second.timestampEpoch + 1_000;
+      const retained = count ? [{ ...logEntry(7, "Agent.log"), timestamp: endMs - 1 }] : [];
+      const outside = { ...logEntry(8, "Agent.log"), timestamp: endMs };
+      loadFiles(mode === "archive" ? [...records, {
+        ...archivedTextLog("archive.zip::Agent.log"), timestampEpoch: endMs, timestamp: new Date(endMs).toISOString(),
+      }] : records);
+      useLogStore.setState({ entries: mode === "open" ? [...retained, outside] : retained });
+      useEvtxStore.getState().setTimeRange({ startMs: first.timestampEpoch, endMs });
+      useEvtxLayoutStore.getState().setActiveView("correlation");
+      const result = sessionResult("00000000-0000-4000-8000-000000000840", 1);
+      const edgesPreview = fixtureEdges("exactPair");
+      const items = records.map(({ eventRecordId, timestampEpoch }) => eventItem(eventRecordId, timestampEpoch));
+      for (const line of retained) items.push({
+        timestampMs: line.timestamp, severity: "info", message: line.message, logInput: { kind: "entry", ordinal: 0 },
+        origin: { kind: "log", file: line.filePath, source: line.filePath, line: line.lineNumber,
+          recordId: line.id, component: null, machine: null, bundle: null },
+      });
+      const status = { ...result.status, totalItems: items.length, eventItems: 2, logItems: count, totalEdges: edgesPreview.length };
+      const build = vi.mocked(buildEventLogAnalysisSession).mockClear().mockResolvedValueOnce({
+        ...result, status, initialPage: {
+          ...status, offset: 0, nextOffset: null, serializedBytes: 4_096, items, edgesPreview,
+          unplacedPreview: [], coverageGapsPreview: [], coverageGapSources: { sources: [], totalSources: 0 },
+        },
+      });
+      const clipboard = vi.mocked(writeText).mockReset().mockResolvedValue(undefined);
+      render(<EventLogWorkspace />);
+      const panel = within(screen.getByRole("tabpanel", { name: "Correlation" }));
+      fireEvent.click(await panel.findByRole("option", { name: /^Exact, .*2 entries$/ }, { timeout: 3_000 }));
+      expect(build).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ records, entries: retained }));
+      const notice = panel.queryByTestId("correlation-notices");
+      if (notice) expect(notice).toBeVisible();
+      fireEvent.click(panel.getByRole("button", { name: "Copy as text" }));
+      const dialog = screen.getByRole("dialog", { name: /copy/i });
+      expect(clipboard).not.toHaveBeenCalled();
+      await act(async () => { fireEvent.click(within(dialog).getByRole("button", { name: "Full" })); });
+      expect(clipboard).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/message 1[\s\S]*message 2/));
+      const disclosure = "Text log entries were limited to the active time range.";
+      for (const text of [notice?.textContent ?? "", clipboard.mock.calls[0]?.[0]]) {
+        if (mode === "within range") expect.soft(text).not.toContain(disclosure);
+        else expect.soft(text).toContain(disclosure);
+        expect.soft(text).not.toContain("Text logs are not scoped.");
+        expect.soft(text).not.toContain("Events outside the view");
+      }
+    });
+
+    it.each([false, true])("discloses archived text excluded by a finding in Details, Correlation and Full copy (hidden: %s)", async (hidden) => {
+      const { DEFAULT_CORRELATION_WINDOW_DEPS } = await import("./evtx-correlation-window");
+      const records = [1, 2].map(n => ({ ...recordFor(n), activityId: "x" }));
+      const archived = archivedTextLog("bundle.zip::Agent.log");
+      loadFiles(hidden ? [...records, archived] : records);
+      if (hidden) expect(useEvtxStore.getState().setRecordScope({
+        kind: "finding", title: "Matching events", records: new Set(records),
+        counts: { notLoaded: 0, noUsableIdentity: 0, ambiguous: 0, bounded: false },
+      })).toBe(true);
+      expect(useEvtxStore.getState().timeRange).toBeNull();
+      const line = { ...logEntry(7, "Open.log"), timestamp: recordFor(3).timestampEpoch };
+      useLogStore.setState({ entries: [line] });
+      useEvtxStore.setState({ selectedRecordId: 1 });
+      useEvtxLayoutStore.setState({ activeView: "correlation", railTab: "details" });
+      const items = records.map((row, inputOrdinal): ReturnType<typeof eventItem> => {
+        const item = eventItem(row.eventRecordId, row.timestampEpoch);
+        if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
+        return { ...item, origin: { ...item.origin, inputOrdinal, activityId: row.activityId } };
+      });
+      items.push({ timestampMs: line.timestamp, severity: "info", message: line.message,
+        logInput: { kind: "entry", ordinal: 0 },
+        origin: { kind: "log", file: line.filePath, source: line.filePath, line: line.lineNumber,
+          recordId: line.id, component: null, machine: null, bundle: null } });
+      const result = sessionResult("00000000-0000-4000-8000-000000000843", 1);
+      const edgesPreview = fixtureEdges("exactPair");
+      const status = { ...result.status, totalItems: 3, eventItems: 2, logItems: 1, totalEdges: edgesPreview.length };
+      const build = vi.mocked(buildEventLogAnalysisSession).mockClear().mockResolvedValueOnce({
+        ...result, status, initialPage: { ...status, items, edgesPreview, offset: 0, nextOffset: null,
+          serializedBytes: 4_096, unplacedPreview: [], coverageGapsPreview: [], coverageGapSources: { sources: [], totalSources: 0 } },
+      });
+      const query = vi.spyOn(DEFAULT_CORRELATION_WINDOW_DEPS, "queryWindow").mockImplementation(
+        async (sessionId, startMs, endMs) => ({ ...status, sessionId, startMs, endMs, items, offset: 0,
+          nextOffset: null, windowItems: 3, windowItemsBeforeCenter: 0, omittedItems: 0, serializedBytes: 4_096 }),
+      );
+      onTestFinished(() => { query.mockRestore(); });
+      const clipboard = vi.mocked(writeText).mockReset().mockResolvedValue(undefined);
+      render(<EventLogWorkspace />);
+      const panel = within(screen.getByRole("tabpanel", { name: "Correlation" }));
+      fireEvent.click(await panel.findByRole("option", { name: /^Exact, .*2 entries$/ }, { timeout: 3_000 }));
+      const details = await screen.findByRole("region", { name: "Context ±5 min" });
+      expect(await within(details).findByRole("img", { name: "Exact link to selected event" }, { timeout: 3_000 })).toBeVisible();
+      expect(build).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ records, entries: [line] }));
+      const disclosure = "The current filters excluded archived text log entries.";
+      const notice = panel.queryByTestId("correlation-notices");
+      if (hidden) {
+        expect.soft(within(details).queryByText(disclosure)).toBeVisible();
+        expect.soft(panel.queryByText(disclosure)).toBeVisible();
+      }
+      fireEvent.click(panel.getByRole("button", { name: "Copy as text" }));
+      const dialog = screen.getByRole("dialog", { name: /copy/i });
+      expect(clipboard).not.toHaveBeenCalled();
+      await act(async () => { fireEvent.click(within(dialog).getByRole("button", { name: "Full" })); });
+      expect(clipboard).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/message 1[\s\S]*message 2/));
+      for (const text of [details.textContent, notice?.textContent ?? "", clipboard.mock.calls[0]?.[0]]) {
+        if (hidden) expect.soft(text).toContain(disclosure);
+        else expect.soft(text).not.toContain(disclosure);
+        expect.soft(text).not.toMatch(/limited to the active time range|Events outside the view|open log entries were (?:filtered|excluded|limited)/i);
+      }
     });
 
     it("keeps the workspace time range while the Correlation zoom slider handles Escape and navigation", async () => {

@@ -70,6 +70,8 @@ export interface ScopeDisclosureInput {
   visibleCount: number | null;
   /** Archived text rows in the record grid, separate from open log entries. */
   visibleTextCount?: number;
+  /** Filters other than the active time range excluded loaded archive text rows. */
+  archivedTextScoped?: true;
   /** Events loaded. */
   loadedCount: number;
   /** Text-log entries in the session. */
@@ -99,14 +101,21 @@ export const SCOPE_NOT_KNOWN_NOTICE =
  * every text line while leaving all Windows events visible.
  */
 export function scopeDisclosure(input: ScopeDisclosureInput | null): ScopeDisclosure | null {
+  const archived = input?.archivedTextScoped ? "The current filters excluded archived text log entries." : null;
   const clipped = input?.textLogsTimeClipped ? "Text log entries were limited to the active time range." : null;
-  if (input === null || input.visibleCount === null) return { strengthNote: SCOPE_NOT_KNOWN_NOTICE, textLogNote: clipped };
+  if (input === null || input.visibleCount === null) {
+    return { strengthNote: SCOPE_NOT_KNOWN_NOTICE, textLogNote: [archived, clipped].filter(Boolean).join(" ") || null };
+  }
   if (input.visibleCount >= input.loadedCount) {
+    if (archived) return { strengthNote: archived, textLogNote: clipped };
     return clipped === null ? null : { strengthNote: clipped, textLogNote: null };
   }
+  const unscoped = input.textLogCount > 0 && !input.textLogsScoped
+    ? archived ? "Open text logs are not scoped." : "Text logs are not scoped."
+    : null;
   return {
     strengthNote: `Links and strengths are computed over the ${events(input.visibleCount)} visible. Events outside the view can make an Exact link ambiguous.`,
-    textLogNote: clipped ?? (input.textLogCount > 0 && !input.textLogsScoped ? "Text logs are not scoped." : null),
+    textLogNote: [archived, clipped ?? unscoped].filter(Boolean).join(" ") || null,
   };
 }
 

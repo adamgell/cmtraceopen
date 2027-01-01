@@ -308,7 +308,7 @@ export function EventLogWorkspace() {
   const loadError = useEvtxStore((s) => s.loadError);
   const clearError = useEvtxStore((s) => s.deferredClearError);
   const {
-    scopedLogEntries, analysisLogEntries, sourceScoped, untimedLogCount, logStoreLoading,
+    scopedLogEntries, analysisLogEntries, openLogsTimeClipped, sourceScoped, untimedLogCount, logStoreLoading,
     filterSearch, quickFilter, timeRange, timeZoneMode, columnOrder,
   } = useAnalysisLogEntries();
   const records = useEvtxStore((s) => s.records);
@@ -573,12 +573,26 @@ export function EventLogWorkspace() {
   const linkScope = useMemo(() => {
     if (!needsCorrelation || !linkAnalysis) return null;
     const { snapshot, visibleCount } = linkAnalysis;
+    const loadedCount = records.length === snapshot.records.length ? visibleCount : countWindowsEvents(records, sourceMode);
+    const loadedTextCount = records.length - loadedCount;
+    const visibleTextCount = snapshot.records.length - visibleCount;
+    let archivedTextScoped = false;
+    let textLogsTimeClipped = openLogsTimeClipped;
+    if (sourceMode === "files" && loadedTextCount > visibleTextCount) {
+      // The histogram's records include every filter except the time brush.
+      const eligibleTextCount = contextRecords.length === records.length ? loadedTextCount
+        : contextRecords.length === snapshot.records.length ? visibleTextCount
+        : contextRecords.length - countWindowsEvents(contextRecords, sourceMode);
+      archivedTextScoped = loadedTextCount > eligibleTextCount;
+      textLogsTimeClipped ||= eligibleTextCount > visibleTextCount;
+    }
     return {
-      visibleCount, visibleTextCount: snapshot.records.length - visibleCount,
-      loadedCount: countWindowsEvents(records, sourceMode), textLogCount: snapshot.entries.length,
+      visibleCount, visibleTextCount, loadedCount, textLogCount: snapshot.entries.length,
+      ...(archivedTextScoped ? { archivedTextScoped: true as const } : {}),
       ...(snapshot.logsScoped ? { textLogsScoped: true as const } : {}),
+      ...(textLogsTimeClipped ? { textLogsTimeClipped: true as const } : {}),
     };
-  }, [linkAnalysis, records, needsCorrelation, sourceMode]);
+  }, [linkAnalysis, records, needsCorrelation, sourceMode, contextRecords, openLogsTimeClipped]);
   const correlationPending = timelinePending || isLoading || logStoreLoading || (analysis !== null && !currentAnalysis);
   const correlationError = analysisError ?? (currentAnalysis && !linkAnalysis
     ? "The analysis reply does not match this session or its inputs." : null);
