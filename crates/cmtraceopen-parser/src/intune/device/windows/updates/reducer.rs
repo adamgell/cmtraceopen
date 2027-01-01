@@ -66,7 +66,9 @@ pub fn reduce_bundle(
             if is_client {
                 if let Some(failure) = super::sources::classify_update_client_event(event) {
                     match (failure.phase, failure.outcome) {
-                        (UpdatePhase::Install, UpdateOutcome::Failed) => record_blocker(&failure),
+                        (UpdatePhase::Install | UpdatePhase::Download, UpdateOutcome::Failed) => {
+                            record_blocker(&failure);
+                        }
                         (UpdatePhase::Scan, UpdateOutcome::Failed) => {
                             excluded_scan_failures.push(failure);
                         }
@@ -156,13 +158,19 @@ pub fn reduce_bundle(
             policy_observations.push(observation);
         }
     }
+    let mut invalid_registry_selectors = Vec::new();
     for fact in &bundle.registry_facts {
         if !record_can_be_read(&fact.context) {
             exclude_unreadable(&mut input_coverage, &fact.context);
+        } else if let Some(observation) = classify_registry_fact(fact) {
+            policy_observations.push(observation);
             continue;
         }
-        if let Some(observation) = classify_registry_fact(fact) {
-            policy_observations.push(observation);
+        // An unreadable selector can dispute an older choice using provenance alone.
+        if let Some((key, name)) = super::sources::machine_registry(&fact.context)
+            .and_then(super::sources::registry_selector)
+        {
+            invalid_registry_selectors.push((key, name, &fact.context));
         }
     }
     for log in &bundle.supplemental_logs {
@@ -254,6 +262,7 @@ pub fn reduce_bundle(
         &client_observations,
         &invalid_client_sources,
         &excluded_policy_failures,
+        &invalid_registry_selectors,
     );
     snapshot.update_chain = build_update_chain(
         bundle,
@@ -377,6 +386,7 @@ fn build_policy_chain(
         super::sources::ServiceGuidIssue,
     )],
     excluded_policy_failures: &[PolicyObservation],
+    invalid_registry_selectors: &[(&str, &str, &IntuneObservationContext)],
 ) -> PolicyChain {
     let workload_owner = device
         .update_workload_owner
@@ -391,6 +401,7 @@ fn build_policy_chain(
         client_observations,
         invalid_client_sources,
         excluded_policy_failures,
+        invalid_registry_selectors,
     );
 
     let mut evidence: Vec<IntuneEvidenceRef> = observations
@@ -436,18 +447,22 @@ pub(super) struct PolicyDelivery<'a> {
     unresolved: bool,
 }
 
+fn policy_source_key(raw: &str) -> Option<String> {
+    let policy = raw.trim();
+    match super::sources::guid_body(policy) {
+        Some(_) => super::sources::nonzero_guid_body(policy).map(str::to_ascii_lowercase),
+        None if !policy.is_empty() => Some(policy.to_owned()),
+        None => None,
+    }
+}
+
 /// Only setting reports name the policy being retried. An MDM enrollment
 /// may issue independent commands against the same setting.
 fn delivery_key(reading: &PolicyObservation) -> Option<(String, String, String)> {
     if reading.event_id.is_some() {
         return None;
     }
-    let policy = reading.policy_id.as_deref()?.trim();
-    let policy = match super::sources::guid_body(policy) {
-        Some(_) => super::sources::nonzero_guid_body(policy)?.to_ascii_lowercase(),
-        None if !policy.is_empty() => policy.to_owned(),
-        None => return None,
-    };
+    let policy = policy_source_key(reading.policy_id.as_deref()?)?;
     let normalize = |value: Option<&str>| value.unwrap_or_default().trim().to_ascii_lowercase();
     let uri = normalize(reading.setting_uri.as_deref());
     let id = normalize(reading.setting_id.as_deref());
@@ -564,6 +579,26 @@ fn policy_state(
     }
 }
 
+fn agreed_policy_winner(observation: &PolicyObservation) -> Option<String> {
+    use super::sources::NAMED_WINNING_POLICY_ID;
+
+    let mut winners = observation
+        .named_data
+        .iter()
+        .filter(|field| field.name.eq_ignore_ascii_case(NAMED_WINNING_POLICY_ID))
+        .map(|field| field.value.as_str());
+    let mut chosen = winners.next()?;
+    let key = policy_source_key(chosen)?;
+    for other in winners {
+        if policy_source_key(other)? != key {
+            return None;
+        }
+        // Keep an original spelling independent of field order.
+        chosen = chosen.min(other);
+    }
+    Some(chosen.to_owned())
+}
+
 /// A conflict needs two *named* sources for one node.
 ///
 /// A conflict row that names only one policy id is retained as an observation
@@ -588,10 +623,7 @@ fn collect_conflicts(observations: &[PolicyObservation]) -> Vec<PolicyConflict> 
         if let Some(policy_id) = &observation.policy_id {
             ids.push(policy_id.clone());
         }
-        if let Some(winner) = super::sources::named(
-            &observation.named_data,
-            super::sources::NAMED_WINNING_POLICY_ID,
-        ) {
+        if let Some(winner) = agreed_policy_winner(observation) {
             ids.push(winner);
         }
 
@@ -611,11 +643,12 @@ fn collect_conflicts(observations: &[PolicyObservation]) -> Vec<PolicyConflict> 
     let mut conflicts: Vec<PolicyConflict> = nodes
         .into_iter()
         .filter_map(|(node, mut policy_ids, mut evidence)| {
-            policy_ids.sort();
-            policy_ids.dedup();
+            let mut seen = BTreeSet::new();
+            policy_ids.retain(|id| policy_source_key(id).is_some_and(|key| seen.insert(key)));
             if policy_ids.len() < 2 {
                 return None;
             }
+            policy_ids.sort();
             sort_evidence(&mut evidence);
             Some(PolicyConflict {
                 node,
@@ -652,6 +685,17 @@ impl LatestSource {
         }
     }
 
+    // A dispute supplies no source. Only a strictly later dated choice resolves it.
+    fn dispute_selector(&mut self, context: &IntuneObservationContext) {
+        let resolved = self
+            .instant
+            .zip(context_instant(context))
+            .is_some_and(|(choice, dispute)| choice > dispute);
+        if !resolved {
+            self.source = None;
+        }
+    }
+
     // Conflicts are folded in after observations with a usable source.
     fn observe_conflict(&mut self, context: &IntuneObservationContext) {
         let instant = context_instant(context);
@@ -681,6 +725,7 @@ fn assess_effective_source(
         super::sources::ServiceGuidIssue,
     )],
     excluded_policy_failures: &[PolicyObservation],
+    invalid_registry_selectors: &[(&str, &str, &IntuneObservationContext)],
 ) -> EffectiveSourceAssessment {
     let mut configured_evidence = Vec::new();
     let mut use_wu_server = LatestSource::default();
@@ -707,7 +752,7 @@ fn assess_effective_source(
         } else if !setting.eq_ignore_ascii_case(WSUS_SERVER_VALUE) {
             let node = observation.setting_uri.as_deref().unwrap_or(setting);
             policy_driven
-                .entry(node.trim().to_ascii_lowercase())
+                .entry(node.trim().trim_start_matches('\\').to_ascii_lowercase())
                 .or_default()
                 .observe(&observation.context, source);
         }
@@ -730,17 +775,20 @@ fn assess_effective_source(
             .setting_uri
             .as_deref()
             .or(observation.setting_id.as_deref());
-        let Some(selector) =
-            node.and_then(|n| policy_driven.get_mut(&n.trim().to_ascii_lowercase()))
-        else {
+        let Some(selector) = node.and_then(|n| {
+            policy_driven.get_mut(&n.trim().trim_start_matches('\\').to_ascii_lowercase())
+        }) else {
             continue;
         };
-        let resolved = selector
-            .instant
-            .zip(context_instant(&observation.context))
-            .is_some_and(|(choice, dispute)| choice > dispute);
-        if !resolved {
-            selector.source = None;
+        selector.dispute_selector(&observation.context);
+    }
+    for &(key, name, context) in invalid_registry_selectors {
+        if name.eq_ignore_ascii_case(USE_WU_SERVER_VALUE) {
+            use_wu_server.dispute_selector(context);
+        } else if let Some(selector) =
+            policy_driven.get_mut(&format!("{key}\\{name}").to_ascii_lowercase())
+        {
+            selector.dispute_selector(context);
         }
     }
     let configured = match use_wu_server.source {
@@ -2097,6 +2145,7 @@ mod tests {
             &[older, newer],
             &[],
             &[],
+            &[],
         );
 
         assert_eq!(
@@ -2158,9 +2207,33 @@ mod tests {
     /// finding that cited the earlier scan.
     #[test]
     fn a_later_successful_scan_clears_an_earlier_no_applicable_verdict() {
-        let mut empty = reading_at("scan", "succeeded", "wu-40", "2026-01-01T01:00:00Z");
+        use crate::intune::device::windows::updates::NAMED_UPDATE_COUNT;
+        use crate::intune::evidence::IntuneNamedValue;
+
+        let mut empty = reading_at(
+            "applicability",
+            "succeeded",
+            "wu-40",
+            "2026-01-01T01:00:00Z",
+        );
+        empty.event_id = Some(26);
         empty.outcome = UpdateOutcome::NotApplicable;
-        let later = reading_at("scan", "succeeded", "wu-41", "2026-01-01T02:00:00Z");
+        empty.named_data.push(IntuneNamedValue {
+            name: NAMED_UPDATE_COUNT.into(),
+            value: "0".into(),
+        });
+        let control = device_level_signals(std::slice::from_ref(&empty));
+        assert_eq!(
+            control.no_applicable_update.as_ref(),
+            Some(&empty.context.evidence_ref)
+        );
+
+        let mut later = reading_at("scan", "succeeded", "wu-41", "2026-01-01T02:00:00Z");
+        later.event_id = Some(26);
+        later.named_data.push(IntuneNamedValue {
+            name: NAMED_UPDATE_COUNT.into(),
+            value: "1".into(),
+        });
 
         let signals = device_level_signals(&[empty, later]);
 

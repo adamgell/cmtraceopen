@@ -2428,6 +2428,133 @@ fn assert_retry_selector(mut bundle: UpdateEvidenceBundle, known: bool) {
 }
 
 #[test]
+fn opposing_unsupported_value_markers_cannot_decide_an_applied_report() {
+    use cmtraceopen_parser::intune::device::windows::updates::NAMED_UNSUPPORTED_VALUE;
+    use PolicyChainState::{Applied, InsufficientEvidence, UnsupportedValue};
+
+    let mut bundle = selector_retry_bundle();
+    bundle.setting_reports.remove(0);
+    for (markers, expected) in [
+        (["false", "FALSE"], Applied),
+        (["true", "TRUE"], UnsupportedValue),
+        (["false", "true"], InsufficientEvidence),
+    ] {
+        bundle.setting_reports[0].named_data = markers
+            .into_iter()
+            .map(|value| IntuneNamedValue {
+                name: NAMED_UNSUPPORTED_VALUE.into(),
+                value: value.into(),
+            })
+            .collect();
+        for _ in 0..2 {
+            let snapshot = analyze_fixture(&bundle);
+            assert_eq!(snapshot.policy_chain.state, expected, "{markers:?}");
+            assert_eq!(
+                snapshot.policy_chain.effective_source.configured,
+                (expected == Applied).then_some(UpdateSource::WindowsUpdateForBusiness)
+            );
+            for (suffix, present) in [
+                ("/applied", expected == Applied),
+                ("/unsupported-value", expected == UnsupportedValue),
+            ] {
+                assert_eq!(
+                    snapshot
+                        .findings
+                        .iter()
+                        .any(|f| f.finding_id == format!("{POLICY_FINDING_PREFIX}{suffix}")),
+                    present,
+                    "{markers:?} {suffix}"
+                );
+            }
+            bundle.setting_reports[0].named_data.reverse();
+        }
+    }
+}
+
+#[test]
+fn opposing_unsupported_markers_on_a_later_failure_block_a_stale_selector() {
+    use cmtraceopen_parser::intune::device::windows::updates::NAMED_UNSUPPORTED_VALUE;
+
+    for markers in [["true", "false"], ["false", "true"]] {
+        let mut bundle = selector_retry_bundle();
+        bundle.setting_reports[0].named_data = markers
+            .into_iter()
+            .map(|value| IntuneNamedValue {
+                name: NAMED_UNSUPPORTED_VALUE.into(),
+                value: value.into(),
+            })
+            .collect();
+        assert_eq!(
+            analyze_fixture(&bundle).policy_chain.state,
+            PolicyChainState::Applied
+        );
+        assert_retry_selector(bundle.clone(), true);
+
+        let failed = &mut bundle.setting_reports[0];
+        let time = failed.context.source_timestamp.as_mut().unwrap();
+        time.raw_text = "2026-07-31T02:00:00Z".into();
+        time.normalized_utc = Some(time.raw_text.clone());
+        for _ in 0..2 {
+            let snapshot = analyze_fixture(&bundle);
+            assert_ne!(
+                snapshot.policy_chain.state,
+                PolicyChainState::Applied,
+                "{markers:?}"
+            );
+            assert!(!snapshot
+                .findings
+                .iter()
+                .any(|f| f.finding_id == format!("{POLICY_FINDING_PREFIX}/applied")));
+            bundle.setting_reports.reverse();
+        }
+        assert_retry_selector(bundle, false);
+    }
+}
+
+#[test]
+fn opposing_unsupported_markers_on_a_later_conflict_block_a_stale_selector() {
+    use cmtraceopen_parser::intune::device::windows::updates::NAMED_UNSUPPORTED_VALUE;
+    use cmtraceopen_parser::intune::normalized::NormalizedSettingOutcome;
+
+    for markers in [["true", "false"], ["false", "true"]] {
+        let mut bundle = selector_retry_bundle();
+        let conflict = &mut bundle.setting_reports[0];
+        conflict.outcome = NormalizedSettingOutcome::Conflict;
+        conflict.context.evidence_ref.evidence_id = "conflicting-selector".into();
+        let time = conflict.context.source_timestamp.as_mut().unwrap();
+        time.raw_text = "2026-07-31T02:00:00Z".into();
+        time.normalized_utc = Some(time.raw_text.clone());
+        conflict.named_data = markers
+            .into_iter()
+            .map(|value| IntuneNamedValue {
+                name: NAMED_UNSUPPORTED_VALUE.into(),
+                value: value.into(),
+            })
+            .collect();
+        for _ in 0..2 {
+            let snapshot = analyze_fixture(&bundle);
+            let chain = &snapshot.policy_chain;
+            assert_eq!(
+                chain.state,
+                PolicyChainState::InsufficientEvidence,
+                "{markers:?}"
+            );
+            assert!(chain
+                .observations
+                .iter()
+                .any(|o| o.signal == PolicySignal::Conflict));
+            assert!(chain.conflicts.is_empty());
+            assert!(!snapshot
+                .findings
+                .iter()
+                .any(|f| f.finding_id == format!("{POLICY_FINDING_PREFIX}/applied")));
+            bundle.setting_reports.reverse();
+        }
+        assert_retry_selector(bundle, false);
+    }
+}
+
+#[test]
 fn a_capped_selector_failure_only_blocks_an_earlier_choice() {
     let mut bundle = selector_retry_bundle();
     bundle.setting_reports[0].context.access_state = IntuneAccessState::Capped;
@@ -2692,6 +2819,146 @@ fn a_setting_display_name_alone_cannot_establish_update_policy_failure() {
         .findings
         .iter()
         .any(|finding| finding.finding_id.ends_with("/policy/delivery-failed")));
+}
+
+#[test]
+fn a_later_invalid_registry_selector_withholds_only_its_own_choice() {
+    use cmtraceopen_parser::intune::device::windows::updates::{
+        POLICY_MANAGER_UPDATE_KEY, USE_WU_SERVER_VALUE, WSUS_AU_POLICY_KEY, WSUS_POLICY_KEY,
+    };
+
+    let scenario = "effective-wsus-source-when-wufb-expected";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut bundle = build_bundle(scenario, &manifest);
+    let mut fact = bundle.registry_facts[0].clone();
+    fact.context.source_timestamp = bundle.events[0].context.source_timestamp.clone();
+    bundle.events.clear();
+    let quality = "SetPolicyDrivenUpdateSourceForQualityUpdates";
+    let feature = "SetPolicyDrivenUpdateSourceForFeatureUpdates";
+    for (key, name) in [
+        (WSUS_AU_POLICY_KEY, USE_WU_SERVER_VALUE),
+        (WSUS_POLICY_KEY, quality),
+        (POLICY_MANAGER_UPDATE_KEY, feature),
+        (
+            WSUS_POLICY_KEY,
+            "SetPolicyDrivenUpdateSourceForDriverUpdates",
+        ),
+        (
+            POLICY_MANAGER_UPDATE_KEY,
+            "SetPolicyDrivenUpdateSourceForOtherUpdates",
+        ),
+    ] {
+        bundle.registry_facts.clear();
+        let (valid, configured, expected) = if name == USE_WU_SERVER_VALUE {
+            (
+                "1",
+                UpdateSource::Wsus,
+                UpdateSource::WindowsUpdateForBusiness,
+            )
+        } else {
+            (
+                "0",
+                UpdateSource::WindowsUpdateForBusiness,
+                UpdateSource::Wsus,
+            )
+        };
+        bundle.device.expected_update_source = Some(expected);
+        let other = if name == quality { feature } else { quality };
+        for (step, (path, selector, value, known)) in [
+            (key, name, valid, true),
+            (WSUS_POLICY_KEY, other, "malformed", true),
+            (key, name, "malformed", false),
+            (key, name, valid, true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let registry = fact.context.provenance.registry.as_mut().unwrap();
+            registry.key = path.into();
+            registry.value_name = Some(selector.into());
+            fact.value = Some(value.into());
+            fact.context.evidence_ref.evidence_id = format!("reg-selector-{step}");
+            let time = fact.context.source_timestamp.as_mut().unwrap();
+            time.raw_text = format!("2026-07-31T00:00:0{step}Z");
+            time.normalized_utc = Some(time.raw_text.clone());
+            bundle.registry_facts.push(fact.clone());
+            for _ in 0..2 {
+                let snapshot = analyze_fixture(&bundle);
+                let source = &snapshot.policy_chain.effective_source;
+                assert_eq!(source.scanned, None);
+                assert_eq!(
+                    source.configured,
+                    known.then_some(configured.clone()),
+                    "{name} step {step}"
+                );
+                assert_eq!(source.matches_expectation, known.then_some(false));
+                assert_eq!(
+                    snapshot
+                        .findings
+                        .iter()
+                        .any(|f| f.finding_id.ends_with("/effective-source-mismatch")),
+                    known
+                );
+                bundle.registry_facts.reverse();
+            }
+        }
+    }
+}
+
+#[test]
+fn a_newer_malformed_machine_selector_withholds_the_stale_wsus_choice() {
+    let scenario = "effective-wsus-source-when-wufb-expected";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut bundle = build_bundle(scenario, &manifest);
+    let mut time = bundle.events[0].context.source_timestamp.clone().unwrap();
+    bundle.events.clear();
+    let selector = bundle
+        .registry_facts
+        .iter_mut()
+        .find(|fact| fact.context.evidence_ref.evidence_id == "reg-usewuserver")
+        .unwrap();
+    time.raw_text = "2026-07-31T01:00:00Z".into();
+    time.normalized_utc = Some(time.raw_text.clone());
+    selector.context.source_timestamp = Some(time.clone());
+    let mut newer = selector.clone();
+    let control = analyze_fixture(&bundle);
+    assert_eq!(
+        control.policy_chain.effective_source.configured,
+        Some(UpdateSource::Wsus)
+    );
+    assert_eq!(
+        control.policy_chain.effective_source.matches_expectation,
+        Some(false)
+    );
+
+    time.raw_text = "2026-07-31T02:00:00Z".into();
+    time.normalized_utc = Some(time.raw_text.clone());
+    newer.context.source_timestamp = Some(time);
+    newer.context.evidence_ref.evidence_id = "malformed-usewuserver".into();
+    newer.context.access_state = IntuneAccessState::Available;
+    newer.context.parse_state = IntuneParseState::Malformed;
+    newer.value = Some("malformed".into());
+    let excluded = newer.context.evidence_ref.clone();
+    bundle.registry_facts.push(newer);
+    for _ in 0..2 {
+        let snapshot = analyze_fixture(&bundle);
+        assert_eq!(snapshot.input_coverage.unusable_records, 1);
+        assert!(snapshot
+            .input_coverage
+            .unusable_evidence
+            .contains(&excluded));
+        assert!(!snapshot.policy_chain.evidence.contains(&excluded));
+        let source = &snapshot.policy_chain.effective_source;
+        assert!(!source.configured_evidence.contains(&excluded));
+        assert_eq!(source.scanned, None);
+        assert_eq!(source.configured, None);
+        assert_eq!(source.matches_expectation, None);
+        assert!(!snapshot
+            .findings
+            .iter()
+            .any(|f| f.finding_id.ends_with("/effective-source-mismatch")));
+        bundle.registry_facts.reverse();
+    }
 }
 
 #[test]
@@ -3519,6 +3786,60 @@ fn keyed_adapter_applicability_cannot_establish_an_empty_device_scan() {
             assert!(!snapshot.findings.iter().any(|f| f.finding_id == finding));
             input.events[0].named_data.reverse();
         }
+    }
+}
+
+#[test]
+fn a_later_capped_download_failure_blocks_only_the_matching_install() {
+    use cmtraceopen_parser::intune::device::windows::updates::NAMED_UPDATE_GUID;
+
+    let mut bundle = install_with_later_capped_failure();
+    bundle.events[1].event_id = 31;
+    bundle.events[1].context.evidence_ref.evidence_id = "wu-31".into();
+    let excluded = bundle.events[1].context.evidence_ref.clone();
+    let mut admitted = bundle.clone();
+    admitted.events[1].context.access_state = IntuneAccessState::Available;
+    let mut unrelated = bundle.clone();
+    unrelated.events[1]
+        .named_data
+        .iter_mut()
+        .find(|field| field.name == NAMED_UPDATE_GUID)
+        .unwrap()
+        .value = "{cccccccc-0000-0000-0000-000000000003}".into();
+
+    for _ in 0..2 {
+        let control = analyze_fixture(&admitted);
+        assert_eq!(control.update_chain.state, UpdateChainState::DownloadFailed);
+        assert_eq!(
+            control.update_chain.transactions[0].state,
+            UpdateTransactionState::DownloadFailed
+        );
+        assert_eq!(
+            analyze_fixture(&unrelated).update_chain.state,
+            UpdateChainState::Installed
+        );
+
+        let snapshot = analyze_fixture(&bundle);
+        let chain = &snapshot.update_chain;
+        assert!(snapshot
+            .input_coverage
+            .unusable_evidence
+            .contains(&excluded));
+        assert!(!chain.evidence.contains(&excluded));
+        assert_eq!(chain.transactions.len(), 1);
+        assert!(!chain.transactions[0].evidence.contains(&excluded));
+        assert_eq!(chain.state, UpdateChainState::InsufficientEvidence);
+        assert_eq!(
+            chain.transactions[0].state,
+            UpdateTransactionState::InsufficientEvidence
+        );
+        assert!(!snapshot.findings.iter().any(|finding| {
+            finding.finding_id.contains("/installed/")
+                || finding.finding_id.contains("/download-failed/")
+        }));
+        admitted.events.reverse();
+        unrelated.events.reverse();
+        bundle.events.reverse();
     }
 }
 
@@ -7751,6 +8072,81 @@ fn policy_observation_preserves_setting_id_beside_a_valid_uri() {
         .observations
         .iter()
         .any(|o| o.setting_id.as_deref() == Some(upn)));
+}
+
+#[test]
+fn equivalent_policy_guid_spellings_cannot_establish_a_conflict() {
+    let mut bundle = privacy_setting_reports();
+    for report in &mut bundle.setting_reports {
+        report.named_data.clear();
+    }
+    let guid = "aaaaaaaa-0000-0000-0000-000000000001";
+    bundle.setting_reports[0].policy_id = Some(guid.into());
+    for spelling in [format!("{{{guid}}}"), guid.to_ascii_uppercase()] {
+        bundle.setting_reports[1].policy_id = Some(spelling);
+        for _ in 0..2 {
+            let snapshot = analyze_fixture(&bundle);
+            let chain = &snapshot.policy_chain;
+            assert_eq!(
+                chain
+                    .observations
+                    .iter()
+                    .filter(|o| o.signal == PolicySignal::Conflict)
+                    .count(),
+                2
+            );
+            assert!(chain.conflicts.is_empty());
+            assert_eq!(chain.state, PolicyChainState::InsufficientEvidence);
+            assert!(!snapshot.findings.iter().any(|f| f
+                .finding_id
+                .starts_with(&format!("{POLICY_FINDING_PREFIX}/conflict/"))));
+            bundle.setting_reports.reverse();
+        }
+    }
+}
+
+#[test]
+fn a_single_conflict_report_needs_agreeing_winner_ids_to_name_a_second_source() {
+    use cmtraceopen_parser::intune::device::windows::updates::NAMED_WINNING_POLICY_ID;
+    use PolicyChainState::{Conflicted, InsufficientEvidence};
+
+    let mut bundle = privacy_setting_reports();
+    bundle.setting_reports.truncate(1);
+    let a = "aaaaaaaa-0000-0000-0000-000000000001";
+    let b = "bbbbbbbb-0000-0000-0000-000000000002";
+    bundle.setting_reports[0].policy_id = Some(a.into());
+    for (other, expected) in [
+        (format!("{{{}}}", b.to_ascii_uppercase()), Conflicted),
+        (format!("{{{a}}}"), InsufficientEvidence),
+    ] {
+        bundle.setting_reports[0].named_data = [other, b.to_owned()]
+            .into_iter()
+            .map(|value| IntuneNamedValue {
+                name: NAMED_WINNING_POLICY_ID.into(),
+                value,
+            })
+            .collect();
+        for _ in 0..2 {
+            let snapshot = analyze_fixture(&bundle);
+            let chain = &snapshot.policy_chain;
+            assert_eq!(chain.observations.len(), 1);
+            assert_eq!(chain.observations[0].signal, PolicySignal::Conflict);
+            assert_eq!(chain.state, expected);
+            if expected == Conflicted {
+                assert_eq!(chain.conflicts.len(), 1);
+                assert_eq!(chain.conflicts[0].policy_ids.len(), 2);
+            } else {
+                assert!(chain.conflicts.is_empty());
+            }
+            assert_eq!(
+                snapshot.findings.iter().any(|f| f
+                    .finding_id
+                    .starts_with(&format!("{POLICY_FINDING_PREFIX}/conflict/"))),
+                expected == Conflicted
+            );
+            bundle.setting_reports[0].named_data.reverse();
+        }
+    }
 }
 
 #[test]

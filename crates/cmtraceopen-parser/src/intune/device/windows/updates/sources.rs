@@ -745,13 +745,21 @@ pub fn classify_setting_report(report: &NormalizedSettingReport) -> Option<Polic
         return None;
     }
 
-    let unsupported = named(&report.named_data, NAMED_UNSUPPORTED_VALUE)
-        .is_some_and(|value| value.eq_ignore_ascii_case("true"));
-
-    let signal = if unsupported {
-        PolicySignal::UnsupportedValue
-    } else {
-        match report.outcome {
+    let unsupported = agreed_field(&report.named_data, NAMED_UNSUPPORTED_VALUE, |value| {
+        Some(value.trim().to_ascii_lowercase())
+    });
+    let signal = match unsupported {
+        // Disputed markers cannot erase a typed failure or conflict.
+        Err(())
+            if !matches!(
+                report.outcome,
+                NormalizedSettingOutcome::Failed | NormalizedSettingOutcome::Conflict
+            ) =>
+        {
+            PolicySignal::Informational
+        }
+        Ok(Some(value)) if value == "true" => PolicySignal::UnsupportedValue,
+        _ => match report.outcome {
             NormalizedSettingOutcome::Applied => PolicySignal::Applied,
             NormalizedSettingOutcome::Pending => PolicySignal::Pending,
             NormalizedSettingOutcome::Failed => PolicySignal::DeliveryFailed,
@@ -760,7 +768,7 @@ pub fn classify_setting_report(report: &NormalizedSettingReport) -> Option<Polic
             NormalizedSettingOutcome::NotApplicable | NormalizedSettingOutcome::Unknown => {
                 PolicySignal::Informational
             }
-        }
+        },
     };
 
     Some(PolicyObservation {
@@ -792,6 +800,20 @@ pub(super) fn machine_registry(
     .then_some(registry)
 }
 
+/// Identify a source selector independently of whether its value is usable.
+pub(super) fn registry_selector(registry: &IntuneRegistryProvenance) -> Option<(&str, &str)> {
+    let key = registry.key.trim_start_matches('\\');
+    let name = registry.value_name.as_deref()?;
+    let switch = key.eq_ignore_ascii_case(WSUS_AU_POLICY_KEY)
+        && name.eq_ignore_ascii_case(USE_WU_SERVER_VALUE);
+    let driven = (key.eq_ignore_ascii_case(WSUS_POLICY_KEY)
+        || key.eq_ignore_ascii_case(POLICY_MANAGER_UPDATE_KEY))
+        && POLICY_DRIVEN_SOURCE_VALUES
+            .iter()
+            .any(|candidate| candidate.eq_ignore_ascii_case(name));
+    (switch || driven).then_some((key, name))
+}
+
 /// Classify one registry fact into a policy observation.
 ///
 /// Only the values that decide the effective update source are modeled. Others
@@ -807,29 +829,9 @@ pub fn classify_registry_fact(fact: &UpdateRegistryFact) -> Option<PolicyObserva
         && !value.trim().is_empty()
     {
         Some(UpdateSource::Wsus)
-    } else if key.eq_ignore_ascii_case(WSUS_AU_POLICY_KEY)
-        && value_name.eq_ignore_ascii_case(USE_WU_SERVER_VALUE)
-    {
-        // `UseWUServer=0` is the fact that a WSUS server value is *inert*, which
-        // is a different statement from "no WSUS is configured".
-        match value.trim() {
-            "1" => Some(UpdateSource::Wsus),
-            "0" => Some(UpdateSource::WindowsUpdateForBusiness),
-            _ => None,
-        }
-    } else if (key.eq_ignore_ascii_case(WSUS_POLICY_KEY)
-        // The CSP writes the same policy the group policy does, under the
-        // PolicyManager mirror of the key: 0 selects Windows Update, 1 (the
-        // default) selects WSUS. Reading only the group-policy key left a
-        // `PolicyManager` scan source classified as a merely applied setting, so
-        // the device's effective source was never assessed from it.
-        || key.eq_ignore_ascii_case(POLICY_MANAGER_UPDATE_KEY))
-        && POLICY_DRIVEN_SOURCE_VALUES
-            .iter()
-            .any(|candidate| candidate.eq_ignore_ascii_case(value_name))
-    {
-        // 0 selects Windows Update, 1 (the default) selects Windows Server
-        // Update Services.
+    } else if registry_selector(registry).is_some() {
+        // The AU switch and the per-class selectors use the same encoding.
+        // `UseWUServer=0` leaves any configured WSUS server URL inert.
         match value.trim() {
             "0" => Some(UpdateSource::WindowsUpdateForBusiness),
             "1" => Some(UpdateSource::Wsus),

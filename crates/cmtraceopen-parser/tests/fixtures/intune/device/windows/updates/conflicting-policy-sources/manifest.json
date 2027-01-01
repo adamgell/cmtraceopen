@@ -4,7 +4,7 @@
   "extractionProfile": "intune-windows-updates-1",
   "scenario": "conflicting-policy-sources",
   "workload": "device/windows/updates",
-  "description": "Two assigned policies claim the same Update CSP node. One wins; the other is not in force.",
+  "description": "Two assigned policies claim the same Update CSP node. The reports show a conflict and identify no winner.",
   "generatedAtUtc": "2026-07-31T03:00:00Z",
   "artifacts": [
     {
