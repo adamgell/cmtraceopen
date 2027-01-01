@@ -76,7 +76,7 @@ import { useEvtxStore } from "./evtx-store";
 import { formatEventTime, timeZoneLabel } from "./evtx-time";
 import { useEvtxVisualTokens, type EvtxVisualTokens } from "./evtx-visual-tokens";
 import { useThrottledValue } from "./evtx-throttle";
-import type { TimelineItem } from "./unified-timeline";
+import { timelineOriginId, type TimelineItem } from "./unified-timeline";
 
 /** Spec 10: a polite announcement at most once every 5 s. */
 export const CORRELATION_ANNOUNCE_MS = 5_000;
@@ -678,13 +678,37 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
   // failed). It is shown under the plot and is never kept for another chain.
   const [actionMessage, setMessage] = useState<ActionMessage | null>(null);
   const copyRequest = useRef(0);
-  const [copyTrigger, setCopyTrigger] = useState<HTMLElement | null>(null);
+  const loadGeneration = useEvtxStore((s) => s.loadGeneration);
+  const loadedRecords = useEvtxStore((s) => s.records);
+  const isLoading = useEvtxStore((s) => s.isLoading);
+  const disputed = data.currentDisputedOrdinals;
+  const copyDisputed = useMemo(() => {
+    if (!chain || !disputed?.size) return false;
+    // An incomplete preview can disprove a member even when the origin lookup is unavailable.
+    const disputedPreview = new Set<string>();
+    for (const { origin, logInput } of data.unplacedList?.items ?? []) {
+      const ordinal = origin.kind === "event" ? origin.inputOrdinal
+        : logInput?.kind === "record" ? logInput.ordinal : undefined;
+      if (ordinal !== undefined && disputed.has(ordinal)) disputedPreview.add(timelineOriginId(origin));
+    }
+    const memberDisputed = (id: string) => {
+      if (disputedPreview.has(id)) return true;
+      const item = itemsById.get(id);
+      if (item?.logInput?.kind === "record") return disputed.has(item.logInput.ordinal);
+      const origin = item?.origin ?? origins?.get(id);
+      return origin !== undefined && !Array.isArray(origin) && origin.kind === "event" &&
+        origin.inputOrdinal !== undefined && disputed.has(origin.inputOrdinal);
+    };
+    return chain.memberIds.some(memberDisputed) || chain.unresolvedMemberIds.some(memberDisputed);
+  }, [chain, disputed, itemsById, origins, data.unplacedList?.items]);
+  const [copyTrigger, setCopyTrigger] = useState<{ element: HTMLElement; loadGeneration: number } | null>(null);
   // A refreshed model can retain the same chain ID while changing its evidence.
   useLayoutEffect(() => {
     setCopyTrigger(null);
   }, [
     chain, selectedChainId, unplacedOpen, model, itemsById, gaps, scan, unplaced,
     data.scope, data.builtFor, messageSource?.key, data.updating, hasItems, timeZoneMode,
+    loadGeneration, loadedRecords, isLoading, copyDisputed,
   ]);
   // The copied disclosure and timestamps can change without replacing the chain.
   useLayoutEffect(() => {
@@ -692,7 +716,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
     setMessage((current) => current?.chainCopy ? null : current);
   }, [
     scope?.strengthNote, scope?.textLogNote, timeZoneMode, itemsById, gaps, scan, unplaced,
-    model?.edgeInputComplete, model?.unloadedEdgeCount,
+    model?.edgeInputComplete, model?.unloadedEdgeCount, loadGeneration, loadedRecords, isLoading, copyDisputed,
   ]);
   const setActionMessage = useCallback((next: ActionMessage | null) => {
     copyRequest.current += 1;
@@ -920,10 +944,12 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
 
   const copyChain = async () => {
     setCopyTrigger(null);
-    if (!copyTrigger || chain === null || model === null || !hasItems || data.updating) return;
+    if (!copyTrigger || chain === null || model === null || !hasItems || data.updating || copyDisputed) return;
     const current = useEvtxCorrelationStore.getState();
+    const live = useEvtxStore.getState();
     if (current.selectedChainId !== selectedChainId || current.unplacedOpen !== unplacedOpen ||
-        useEvtxStore.getState().timeZoneMode !== timeZoneMode) return;
+        live.isLoading || live.records !== loadedRecords || live.loadGeneration !== copyTrigger.loadGeneration ||
+        live.timeZoneMode !== timeZoneMode) return;
     const text = chainCopyText({
       chain,
       itemsById,
@@ -1055,6 +1081,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
   const visibleWhy = showAllWhy ? why : why.slice(0, CORRELATION_SEQUENCE_INITIAL);
   const plotNotice = plot === null ? null : plotOmissionNotice(plot);
   const canAct = hasItems && !data.updating && chain !== null;
+  const canCopy = canAct && !isLoading && !copyDisputed;
   const actReason = canAct
     ? undefined
     : data.updating
@@ -1408,9 +1435,10 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
                     appearance="secondary"
                     size="small"
                     icon={<Copy16Regular />}
-                    disabledFocusable={!canAct}
-                    title={actReason}
-                    onClick={canAct ? (event) => setCopyTrigger(event.currentTarget) : undefined}
+                    disabledFocusable={!canCopy}
+                    title={copyDisputed ? "An entry in this chain has conflicting evidence."
+                      : isLoading ? "Wait for the update to finish." : actReason}
+                    onClick={canCopy ? (event) => setCopyTrigger({ element: event.currentTarget, loadGeneration }) : undefined}
                   >
                     Copy as text
                   </Button>
@@ -1421,9 +1449,9 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
         )}
         {chain === null && feedback}
       </div>
-      <ExportPrivacyDialog key="chain-copy" request={canAct && copyTrigger ? {
+      <ExportPrivacyDialog key="chain-copy" request={canCopy && copyTrigger ? {
         title: "Copy chain as text",
-        returnFocusTo: copyTrigger,
+        returnFocusTo: copyTrigger.element,
         onCancel: () => setCopyTrigger(null),
         onConfirm: () => void copyChain(),
       } : null} />

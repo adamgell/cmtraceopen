@@ -1197,6 +1197,21 @@ describe("the chain list (spec 8.11)", () => {
     expect(screen.getByRole("region", { name: "Sequence" })).toHaveTextContent("message 202");
   });
 
+  it.each([false, true])("rechecks Full copy of retained detail during retry (disputed member: %s)", async disputed => {
+    const { records, data, target } = positionedPairsOverCap();
+    seedStore(records);
+    vi.mocked(writeText).mockResolvedValue(undefined);
+    useEvtxCorrelationStore.getState().selectChain(target.id);
+    const { update } = show(data);
+    update({ ...data, stage: "scanning", currentDisputedOrdinals: new Set(disputed ? [202, 201] : [202]) });
+    expect(screen.getByRole("option", { selected: true })).toHaveAttribute("data-chain-id", target.id);
+    expect(screen.getByRole("region", { name: "Sequence" })).toHaveTextContent("message 202");
+    const trigger = screen.getByRole("button", { name: "Copy as text" });
+    if (!disputed || trigger.getAttribute("aria-disabled") !== "true") await copyFull(trigger);
+    if (disputed) expect(writeText).not.toHaveBeenCalled();
+    else expect(writeText).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/message 201[\s\S]*message 202/));
+  });
+
   it("keeps the 101st chain visible but excludes a newly disputed event from marker and table actions during retry", () => {
     const { records, data, target } = positionedPairsOverCap();
     seedStore(records);
@@ -2125,6 +2140,34 @@ describe("Copy as text", () => {
     expect(ipc).not.toHaveBeenCalled();
   });
 
+  it.each(["stable", "records", "generation", "loading", "time zone"] as const)("rechecks the live source before Full confirmation (%s)", async change => {
+    const records = [recordFor(1), recordFor(2)];
+    seedStore(records);
+    vi.mocked(writeText).mockResolvedValue(undefined);
+    show(positionedPairData(records));
+    const selected = useEvtxCorrelationStore.getState().selectedChainId;
+    expect(selected).not.toBeNull();
+    const generation = useEvtxStore.getState().loadGeneration;
+    const dialog = openChainChoice();
+    const full = within(dialog).getByRole("button", { name: "Full" });
+    await act(async () => {
+      // Confirm before React can reconcile the open dialog with the new store state.
+      if (change === "records") useEvtxStore.setState({ records: records.map(row => ({ ...row, message: "replacement" })) });
+      if (change === "generation") useEvtxStore.getState().beginSourceOpen().finish();
+      if (change === "loading") useEvtxStore.setState({ isLoading: true });
+      if (change === "time zone") useEvtxStore.setState({ timeZoneMode: "local" });
+      expect(useEvtxStore.getState().loadGeneration).toBe(generation + Number(change === "generation"));
+      expect(useEvtxStore.getState().isLoading).toBe(change === "loading");
+      expect(useEvtxCorrelationStore.getState().selectedChainId).toBe(selected);
+      expect(full).toBeInTheDocument();
+      fireEvent.click(full);
+    });
+    await waitFor(() => expect(dialog).not.toBeInTheDocument());
+    if (change === "stable") {
+      expect(writeText).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/message 1[\s\S]*message 2/));
+    } else expect(writeText).not.toHaveBeenCalled();
+  });
+
   it.each(["chain", "model"])("retires an open privacy choice when the %s changes", async (change) => {
     const data = change === "chain" ? mixedData() : pairData();
     const { update } = show(data);
@@ -2310,6 +2353,38 @@ describe("Copy as text", () => {
     expect(screen.queryByTestId("correlation-action-alert")).toBeNull();
   });
 
+  it.each([1, 2])("rechecks an open Full choice against an incomplete unplaced preview on retry (disputed ordinal %i)", async ordinal => {
+    const first = recordFor(1);
+    seedStore([first, ...[2, 3].map(id => ({ ...recordFor(id), timestamp: "", timestampEpoch: null }))]);
+    const placed = eventItem(1, first.timestampEpoch);
+    const { origin } = eventItem(2, T0);
+    if (placed.origin.kind !== "event" || origin.kind !== "event") throw new Error("Expected event fixtures");
+    const preview: UnplacedItem = {
+      reason: "missingTimestamp", message: "message 2", origin: { ...origin, inputOrdinal: 1 },
+    };
+    const data = pairData({
+      items: [{ ...placed, origin: { ...placed.origin, inputOrdinal: 0 } }],
+      scope: { visibleCount: 3, loadedCount: 3, textLogCount: 0 },
+      unplacedList: { items: [preview], total: 2 },
+      unplaced: { scanComplete: true, unplacedListComplete: false, unplacedIds: new Set([rid(2)]) },
+    });
+    expect(data.origins).toBeNull();
+    expect(data.itemsById.has(rid(2))).toBe(false);
+    vi.mocked(writeText).mockResolvedValue(undefined);
+    const { update } = show(data);
+    const trigger = screen.getByRole("button", { name: "Copy as text" });
+    const dialog = openChainChoice(trigger);
+    update({ ...data, stage: "scanning", currentDisputedOrdinals: new Set([ordinal]) });
+    if (ordinal === 1) {
+      await waitFor(() => expect(dialog).not.toBeInTheDocument());
+      expect(trigger).toHaveAttribute("aria-disabled", "true");
+      expect(writeText).not.toHaveBeenCalled();
+      return;
+    }
+    await act(async () => { fireEvent.click(within(dialog).getByRole("button", { name: "Full" })); });
+    expect(writeText).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("Key: activityId x"));
+  });
+
   describe("chain copy feedback", () => {
     const scope = { visibleCount: 2, loadedCount: 2, textLogCount: 0 };
     const warning = "Events outside the view can make an Exact link ambiguous.";
@@ -2448,6 +2523,28 @@ describe("Copy as text", () => {
     await copyFull();
     await waitFor(() => expect(writeText).toHaveBeenCalledTimes(1));
     expect(vi.mocked(writeText).mock.calls[0]?.[0]).toContain(warning);
+  });
+
+  it.each(["success", "failure"])("ignores a late clipboard %s after a source generation change", async outcome => {
+    const records = [recordFor(1), recordFor(2)];
+    seedStore(records);
+    const copy = deferred<void>();
+    vi.mocked(writeText).mockReturnValueOnce(copy.promise);
+    show(positionedPairData(records));
+    const generation = useEvtxStore.getState().loadGeneration;
+    const selected = useEvtxCorrelationStore.getState().selectedChainId;
+    await copyFull();
+    expect(writeText).toHaveBeenCalledOnce();
+    act(() => { useEvtxStore.getState().beginSourceOpen().finish(); });
+    expect(useEvtxStore.getState().loadGeneration).toBe(generation + 1);
+    expect(useEvtxCorrelationStore.getState().selectedChainId).toBe(selected);
+    await act(async () => {
+      if (outcome === "success") copy.resolve(undefined);
+      else copy.reject(new Error("clipboard denied"));
+      await copy.promise.catch(() => undefined);
+    });
+    expect(status()).toBeEmptyDOMElement();
+    expect(screen.queryByTestId("correlation-action-alert")).toBeNull();
   });
 
   it.each(["success", "failure"])("ignores a late clipboard %s after selecting another chain", async (outcome) => {
