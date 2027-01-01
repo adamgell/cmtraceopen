@@ -963,6 +963,32 @@ describe("EvtxInsightsRail", () => {
       expect(panel.querySelector('[aria-live]:not([aria-live="off"]), [role="status"], [role="alert"], [role="log"], output')).toBeNull();
     }
 
+    it("keeps the current unplaced summary readable during an ambiguous-only lookup", () => {
+      const edges = fixtureEdges("group3");
+      const ids = idsOf(edges);
+      const records = [...ids.map(id => recordFor(numberOf(id))),
+        { ...recordFor(99), timestamp: "", timestampEpoch: null }];
+      const line = "1 timeline item could not be placed: no timestamp";
+      useEvtxStore.setState({ records });
+      useEvtxLayoutStore.setState({ railTab: "chains", activeView: "table" });
+      const data = makeData({
+        items: [], edges, hasItems: false, stage: "scanning", scan: { state: "idle" },
+        unplacedList: { items: [], total: 1 }, unplaced: { unplacedListComplete: false },
+        nextScan: { state: "running", stoppedBy: null, error: null,
+          progress: { checkedIds: 1, totalIds: ids.length, retainedItems: 0 } },
+      });
+      data.inputRecords = records;
+      const chains = railChainsFor(data, true, { missing: false, filtered: false }, line);
+      render(<EvtxInsightsRail summary={null} records={records} chains={chains} unplacedLine={line} />);
+      const panel = screen.getByRole("tabpanel", { name: /^Chains/ });
+      expect(panel).toHaveAttribute("aria-busy", "true");
+      expect(tab("Chains")).toBeVisible();
+      expect(within(panel).queryByRole("article")).toBeNull();
+      expect(within(panel).queryByRole("button")).toBeNull();
+      expect(panel).not.toHaveTextContent(/No linked events|No chains were found|message \d+|ActivityId/i);
+      expect(within(panel).getByText(line)).toBeVisible();
+    });
+
     it.each(["pending", "failed"])("keeps verified lookup counts readable with a %s diagnosis at the rail boundary", (state) => {
       const { data } = pairRail();
       useEvtxLayoutStore.setState({ activeView: "table" });
