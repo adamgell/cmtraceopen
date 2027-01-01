@@ -37,7 +37,9 @@ import { useUiStore } from "../../stores/ui-store";
 import EvtxCorrelationView, { CORRELATION_ANNOUNCE_MS } from "./EvtxCorrelationView";
 import { scopeFailureText } from "./evtx-correlation-actions";
 import viewSource from "./EvtxCorrelationView.tsx?raw";
+import { buildCorrelationChains } from "./evtx-correlation-chains";
 import { classifyCoverageGaps } from "./evtx-correlation-gaps";
+import { linkPartnerCounts } from "./evtx-origin-links";
 import { conflictingOriginIds } from "./evtx-correlation-load";
 import { originLookup } from "./evtx-origin-scope";
 import { openCorrelationView, useEvtxCorrelationStore } from "./evtx-correlation-store";
@@ -645,6 +647,71 @@ describe("Not placed in Correlation", () => {
       fireEvent.keyDown(screen.getByRole("listbox"), { key: "End" });
       expect(screen.getByTestId("unplaced-pane")).toBeInTheDocument();
     };
+
+    it("announces a confirmed empty Not placed pane once while chain edges are partial", () => {
+      vi.useFakeTimers();
+      const initial = pairData({ builtFor: "session:1", unplacedList: one });
+      const { update } = show(initial);
+      open();
+      update(pairData({
+        builtFor: "session:2", unplacedList: none, unplaced: { unplacedListComplete: true },
+        totalEdges: 2, edgeState: { error: "edges down", complete: false },
+        scan: { state: "complete" }, updating: false,
+      }));
+      expect(screen.queryByTestId("unplaced-pane")).toBeNull();
+      expect(screen.getByRole("option", { selected: true })).toHaveAttribute("data-chain-id", requireFixture(initial.model?.chains[0]).id);
+      settle();
+      expect.soft(announcer().textContent).toBe(`1 chain. Correlation edges are partial. ${notice}, showing a chain`);
+      update(pairData({ builtFor: "session:3", unplacedList: none }));
+      settle();
+      expect(announcer()).toHaveTextContent(/^1 chain$/);
+    });
+
+    it.each(["returns", "automatic", "explicit"] as const)("closes a confirmed empty pane without discarding a chain missing from partial edges (%s)", mode => {
+      vi.useFakeTimers();
+      const first = fixtureEdges("exactPair");
+      const edges = [...first, ...fixtureEdges("exactPair", 10)];
+      const firstItems = [eventItem(1, T0), eventItem(2, T0 + 1_000)];
+      const items = [...firstItems, eventItem(11, T0 + 20_000), eventItem(12, T0 + 21_000)];
+      const initial = makeData({ edges, items, builtFor: "session:1", unplacedList: one });
+      const { update } = show(initial);
+      const wanted = requireFixture(initial.model?.chains[1]);
+      fireEvent.click(requireFixture(rows()[1]));
+      open();
+      expect(useEvtxCorrelationStore.getState().selectedChainId).toBe(wanted.id);
+
+      update(makeData({
+        edges: first, items: firstItems, totalEdges: 2, builtFor: "session:2",
+        edgeState: { error: "edges down", complete: false },
+        unplacedList: none, unplaced: { unplacedListComplete: true },
+        scan: { state: "complete" }, updating: false,
+      }));
+      expect.soft(useEvtxCorrelationStore.getState().unplacedOpen).toBe(false);
+      expect(useEvtxCorrelationStore.getState().selectedChainId).toBe(wanted.id);
+      expect(screen.queryByRole("option", { selected: true })).toBeNull();
+      if (mode !== "returns") {
+        const complete = makeData({ edges: first, items: firstItems, builtFor: "session:3", unplacedList: none });
+        const replacement = requireFixture(complete.model?.chains[0]).id;
+        expect(replacement).not.toBe(wanted.id);
+        update(complete);
+        const selected = screen.getByRole("option", { selected: true });
+        expect(selected).toHaveAttribute("data-chain-id", replacement);
+        expect(announcer()).not.toHaveTextContent(notice);
+        if (mode === "explicit") fireEvent.click(selected);
+        settle();
+        expect.soft(announcer().textContent).toBe(mode === "explicit" ? "1 chain" : `1 chain. ${notice}, showing a chain`);
+        update(makeData({ edges: first, items: firstItems, builtFor: "session:4", unplacedList: none }));
+        settle();
+        expect(announcer()).toHaveTextContent(/^1 chain$/);
+        return;
+      }
+      settle();
+      expect.soft(announcer().textContent).toBe(`1 chain. Correlation edges are partial. ${notice}`);
+      update(makeData({ edges, items, builtFor: "session:2", unplacedList: none }));
+      settle();
+      expect(screen.getByRole("option", { selected: true })).toHaveAttribute("data-chain-id", wanted.id);
+      expect(announcer()).toHaveTextContent(/^2 chains$/);
+    });
 
     it("names no replacement when no chains remain", () => {
       vi.useFakeTimers();
@@ -1359,6 +1426,39 @@ describe("the chain list (spec 8.11)", () => {
     expect(lines).toContain("Correlation details are paged and bounded: 30 correlation edges were not loaded, so chains may be incomplete.");
     expect(lines).toContain("Showing the first 100 of 120; 20 omitted.");
     expect(lines).toHaveLength(2 + 0 + (lines.length - 2));
+  });
+
+  it.each(["disputed", "independent", "empty"] as const)("qualifies a withheld relationship in the main view (%s)", mode => {
+    const cited = synthetic("cited", rid(1), rid(2));
+    const peer = { ...recordFor(2), activityId: "other", relatedActivityId: cited.key.value };
+    const related = { ...cited, id: "related", evidence: cited.evidence.map(row =>
+      row.originId === rid(2) ? { ...row, field: "relatedActivityId" as const } : row) };
+    const items = mode === "empty" ? [] : [eventItem(1, T0), eventItem(2, T0 + 1_000)];
+    const edges = mode === "empty" ? [] : mode === "independent" ? [cited, related] : [cited];
+    const model = buildCorrelationChains({
+      items, timelineEdges: edges, totalTimelineEdges: edges.length, findings: [],
+      disputedCitation: ({ originId, field, value }) => originId === rid(2) &&
+        ((field === "activityId" && value !== peer.activityId) ||
+          (field === "relatedActivityId" && value !== peer.relatedActivityId)),
+    });
+    expect(model.edgeInputComplete).toBe(true);
+    expect(model.linkedPairs).toHaveLength(mode === "independent" ? 1 : 0);
+    const data = makeData({ items, edges });
+    const linkPartners = linkPartnerCounts(model.linkedPairs);
+    show({ ...data, model, linkPartners, counts: data.counts && { ...data.counts, model, linkPartners } });
+    const absence = screen.queryByText("No correlation chains were found in this session.");
+    if (mode === "disputed") {
+      expect.soft(screen.getByText(/chains . strongest first/i)).not.toHaveTextContent(/^0 chains/i);
+      expect.soft(announcer()).not.toHaveTextContent(/0 chains/i);
+      expect.soft(announcer()).toHaveTextContent(/withheld.*conflict/i);
+      expect.soft(absence).toBeNull();
+      expect(screen.getByTestId("correlation-notices")).toHaveTextContent(/withheld.*conflict/i);
+    } else {
+      expect(screen.queryByTestId("correlation-notices")).toBeNull();
+      expect(announcer()).toHaveTextContent(mode === "empty" ? /^0 chains$/ : /^1 chain$/);
+      if (mode === "empty") expect(absence).toBeInTheDocument();
+      else expect(model.linkedPairs[0]?.endpointObservations).toEqual([related.evidence]);
+    }
   });
 
   it("says no chain was found without claiming the session has none when edges were not all loaded", () => {

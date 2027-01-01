@@ -13,7 +13,7 @@ import {
   unresolvedNotice,
   whyStatement,
 } from "./evtx-correlation-copy";
-import { chainKeyEvidence, projectChainEvidence } from "./evtx-correlation-chains";
+import { chainKeyEvidence, LINK_DISPUTE_NOTICE, projectChainEvidence } from "./evtx-correlation-chains";
 import { gapsClearCompleteness } from "./evtx-correlation-gaps";
 import { recordOrdinal } from "./evtx-correlation-load";
 import { timelineOriginId } from "./unified-timeline";
@@ -99,6 +99,7 @@ export function railChainsFor(
     edgeErrorNotice(data.edges.error),
     gap,
     affectedOriginNotice(data),
+    model.linksWithheld ? LINK_DISPUTE_NOTICE : null,
     scanNotice(data.scan),
     model.ignoredRelationCount > 0 ? "Some relationships lacked distinct endpoints and could not be displayed." : null,
     data.duplicateOriginIds?.size ? "Some entries have conflicting identifiers." : null,
