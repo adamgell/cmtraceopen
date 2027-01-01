@@ -692,6 +692,41 @@ describe("EvtxInsightsRail", () => {
       },
     );
 
+    it.each(["placed", "unplaced"])("reveals the selected %s Windows member's chain beyond 100 stronger pairs", mode => {
+      const [placed, untimed] = positionedPair().items;
+      if (!placed || untimed?.origin.kind !== "event") throw new Error("Expected the positioned pair");
+      const target = { ...recordFor(1), timestamp: "", timestampEpoch: null };
+      const extra = Array.from({ length: 200 }, (_, i) => recordFor(i + 3));
+      const records = [recordFor(2), target, ...extra];
+      const items = [placed, ...extra.map((record, i) => {
+        const item = eventItem(record.id, record.timestampEpoch);
+        if (item.origin.kind !== "event") throw new Error("Expected an event");
+        return { ...item, origin: { ...item.origin, inputOrdinal: i + 2 } };
+      })];
+      const edges = Array.from({ length: 100 }, (_, i) => synthetic(`pair-${i}`, rid(2 * i + 3), rid(2 * i + 4)));
+      const rows = [{ origin: untimed.origin, message: target.message, reason: "missingTimestamp" as const }];
+      const data = makeData({
+        items, edges: [...edges, synthetic("tail", rid(1), rid(2), "candidate")],
+        scope: { visibleCount: records.length, loadedCount: records.length, textLogCount: 0 },
+        unplacedList: { items: rows, total: 1 },
+        unplaced: { scanComplete: true, unplacedListComplete: true, unplacedIds: new Set([rid(1)]) },
+      });
+      expect(data.model?.chains).toHaveLength(100);
+      expect(data.model?.beyondCap).toMatchObject([{ strength: "candidate", members: [rid(1), rid(2)] }]);
+      const chains = railChainsFor({ ...data, inputRecords: records, origins: originLookup(items, rows) },
+        true, { missing: false, filtered: false }, null);
+      useEvtxStore.setState({ records, selectedRecordId: mode === "placed" ? 2 : target.id, timeZoneMode: "utc" });
+      useEvtxLayoutStore.setState({ railTab: "chains" });
+      render(<EvtxInsightsRail summary={null} records={records} chains={chains} />);
+      const card = screen.getByRole("article", { current: true });
+      expect(card).toHaveAccessibleName(/102 · message 2, Candidate, 2 entries, partial, contains the selected entry$/);
+      const step = within(card).getByRole("listitem");
+      expect(step).toHaveTextContent(placed.message);
+      expect(step).toHaveTextContent("10:20:02");
+      expect(within(card).getByRole("button", { name: /^Open in correlation view:/ })).toBeEnabled();
+      expect(within(card).getByRole("button", { name: /^Show in table:/ })).toBeEnabled();
+    });
+
     it("marks and scopes the submitted Windows event past an identical loaded twin", () => {
       const cited = recordFor(2);
       const twin = { ...cited, id: 42 };
@@ -896,6 +931,21 @@ describe("EvtxInsightsRail", () => {
       expect(within(card).getByRole("button", { name: /^Open in correlation view: Ambiguous,/i })).toBeVisible();
       expect(within(card).queryByRole("button", { name: /^Show in table/ })).toBeNull();
       expect(panel.getByText(/no exact or candidate links/i)).toBeVisible();
+    });
+
+    it.each([false, true])("qualifies coverage-blocked results in Chains (also exact: %s)", alsoExact => {
+      const edges = [...fixtureEdges("gappedPair"), ...(alsoExact ? fixtureEdges("exactPair", 10) : [])];
+      const panel = show({ edges, items: idsOf(edges).map(id => eventItem(numberOf(id), T0 + numberOf(id) * 1_000)) });
+      const card = panel.getByRole("article", { name: /^Coverage blocked,/i });
+      expect(card).toHaveTextContent(/coverage gap stops a link/i);
+      expect(within(card).getByRole("button", { name: /^Open in correlation view: Coverage blocked,/i })).toBeEnabled();
+      expect(within(card).queryByRole("button", { name: /^Show in table/ })).toBeNull();
+      expect(tab(alsoExact ? "Chains 1" : "Chains")).toBeVisible();
+      expect(panel.queryByText(/No linked events|^No exact or candidate links\.$/i)).toBeNull();
+      if (alsoExact) expect(panel.queryByText(/no exact or candidate links/i)).toBeNull();
+      else expect(panel.getByRole("status")).toHaveTextContent(
+        "No exact or candidate links in the loaded results.",
+      );
     });
 
     it("groups chain articles in a named list with the strongest first", () => {

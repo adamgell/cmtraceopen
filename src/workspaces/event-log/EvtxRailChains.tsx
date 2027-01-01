@@ -211,8 +211,15 @@ export function EvtxRailChains({ chains, selectedRecord, disputedOrdinals, canRe
         !isUniqueArchiveTarget(selectedRecord, current.inputRecords))) return null;
     return selectedMemberId(current, selectedRecord, disputedOrdinals);
   }, [current, selectedRecord, disputedOrdinals, archiveRows]);
-  const displayed = useMemo(() => current && memberId !== null
-    ? withSelectedChain(current, { memberId }) : current, [current, memberId]);
+  const displayed = useMemo(() => {
+    if (!current || memberId === null) return current;
+    if (current.itemsById.has(memberId)) return withSelectedChain(current, { memberId });
+    // selectedMemberId verified this unplaced event against the complete preview and submitted record.
+    const model = current.model;
+    if (!model?.beyondCap || model.chains.some(row => row.unresolvedMemberIds.includes(memberId))) return current;
+    const omitted = model.beyondCap.find(row => row.members.includes(memberId));
+    return omitted ? withSelectedChain(current, { chainId: omitted.id }) : current;
+  }, [current, memberId]);
   const [failure, setFailure] = useState<{ chainId: string; text: string } | null>(null);
   useLayoutEffect(() => {
     setFailure(null);
@@ -287,9 +294,12 @@ export function EvtxRailChains({ chains, selectedRecord, disputedOrdinals, canRe
             : "No chains were found among the edges that were loaded."}
         </div>
       )}
-      {count === 0 && !chains.data.updating && model.chains.length > 0 && (
-        <div role="status">No exact or candidate links.</div>
-      )}
+      {!chains.data.updating && chains.data.nextScan?.state !== "running" && model.chains.length > 0 &&
+        model.counts.exact === 0 && model.counts.candidate === 0 && (
+          <div role="status">
+            {count === 0 ? "No exact or candidate links." : "No exact or candidate links in the loaded results."}
+          </div>
+        )}
       {model.chains.length > 0 && (
         <ol aria-label="Chains, strongest first" role="list" style={{
           display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: "12px", listStyle: "none", margin: 0, padding: 0,
