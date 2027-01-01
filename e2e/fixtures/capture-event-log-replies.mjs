@@ -22,11 +22,11 @@
  *
  * How it works
  * ------------
- * 1. Writes each scope's records and gaps to a separate input file in a fresh temporary directory.
+ * 1. Writes each canonical input and its window requests together in a temporary file.
  * 2. Runs the ignored capture_event_log_replies test for each scope with distinct temporary
  *    input and output paths. The Rust test runs the real analysis engine.
- * 3. Checks the session ID and diagnosis overview and adds provenance for every reply set.
- * 4. Only then publishes all six input and reply pairs through `publishFixtures`. Each file is staged
+ * 3. Checks the session ID, windows and diagnosis overview and adds provenance for every reply set.
+ * 4. Publishes the six input/reply pairs and full window requests together. Each file is staged
  *    next to its target, existing targets are backed up, and the staged files are renamed into
  *    place (same directory, so each rename is atomic). If a rename fails, the files already
  *    renamed are restored from their backups. A failed or interrupted capture therefore leaves the
@@ -80,7 +80,7 @@ import {
   buildParseResult,
   captureInputs,
   engineInput,
-  engineInputSha256,
+  windowsMatch,
 } from "./event-log-data.ts";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -157,25 +157,16 @@ function publishFixtures(pairs) {
   }
 }
 
-function windowsMatch(input, replies) {
-  const answers = replies.timelineWindows;
-  return Array.isArray(answers) && answers.length === input.timelineWindows.length &&
-    input.timelineWindows.every((request, i) => {
-      const answer = answers[i];
-      const window = answer?.window;
-      return Object.entries(request).every(([key, value]) => answer?.[key] === value) &&
-        window?.sessionId === input.sessionId && window.revision === replies.finalize?.revision &&
-        window.startMs === request.startMs && window.endMs === request.endMs;
-    });
-}
-
 const inputs = captureInputs(buildParseResult());
 const sourceHash = engineSourceSha256();
 
 if (process.argv.includes("--check")) {
   const problems = [];
-  for (const { name, parseResult, inputPath, repliesPath } of inputs) {
-    const input = engineInput(parseResult, name);
+  for (const { name, parseResult, inputPath, repliesPath, inputSha256, timelineWindows, windowFile } of inputs) {
+    const input = engineInput(parseResult);
+    if (windowFile && (!existsSync(windowFile.path) || readFileSync(windowFile.path, "utf8") !== windowFile.text)) {
+      problems.push(`${name} window requests are missing or differ from the dataset`);
+    }
     if (!existsSync(inputPath) || readFileSync(inputPath, "utf8") !== JSON.stringify(input)) {
       problems.push(`${name} input is missing or differs from the dataset`);
     }
@@ -188,8 +179,8 @@ if (process.argv.includes("--check")) {
     if (sessionId !== input.sessionId || !diagnosis?.overview) {
       problems.push(`${name} replies lack the expected session ID or diagnosis`);
     }
-    if (!windowsMatch(input, replies)) problems.push(`${name} timeline windows differ from the requests`);
-    if (provenance?.inputSha256 !== engineInputSha256(parseResult, name)) {
+    if (!windowsMatch(timelineWindows, replies)) problems.push(`${name} timeline windows differ from the requests`);
+    if (provenance?.inputSha256 !== inputSha256) {
       problems.push(`${name} dataset changed since capture`);
     }
     if (provenance?.engineSourceSha256 !== sourceHash) {
@@ -212,12 +203,12 @@ if (process.argv.includes("--check")) {
 const engineCommit = git("rev-parse", "HEAD");
 const engineTreeDirty = git("status", "--porcelain", "--", ...DIRTY_PATHS) !== "";
 
-function capture({ name, parseResult, inputPath: targetInput, repliesPath }, tempDir) {
+function capture({ name, parseResult, inputPath: targetInput, repliesPath, inputSha256, timelineWindows, windowFile }, tempDir) {
   const inputPath = path.join(tempDir, `${name}-input.json`);
   const outputPath = path.join(tempDir, `${name}-output.json`);
-  const input = engineInput(parseResult, name);
+  const input = engineInput(parseResult);
   const inputText = JSON.stringify(input);
-  writeFileSync(inputPath, inputText);
+  writeFileSync(inputPath, JSON.stringify({ input, timelineWindows }));
 
   execFileSync(
     "cargo",
@@ -240,7 +231,7 @@ function capture({ name, parseResult, inputPath: targetInput, repliesPath }, tem
   if (engine.sessionId !== input.sessionId || !engine.diagnosis?.overview) {
     throw new Error("the capture output is not an engine reply set (missing sessionId or diagnosis)");
   }
-  if (!windowsMatch(input, engine)) throw new Error(`${name} capture returned mismatched timeline windows`);
+  if (!windowsMatch(timelineWindows, engine)) throw new Error(`${name} capture returned mismatched timeline windows`);
   const replies = {
     about:
       "Replies captured from the real event-log analysis engine (EventLogAnalysisSession) over the " +
@@ -251,7 +242,7 @@ function capture({ name, parseResult, inputPath: targetInput, repliesPath }, tem
       engineCommit,
       engineTreeDirty,
       capturedBy: "e2e/fixtures/capture-event-log-replies.mjs",
-      inputSha256: engineInputSha256(parseResult, name),
+      inputSha256,
       engineSourceSha256: sourceHash,
     },
     ...engine,
@@ -266,6 +257,7 @@ function capture({ name, parseResult, inputPath: targetInput, repliesPath }, tem
   return [
     [targetInput, inputText],
     [repliesPath, repliesText],
+    ...(windowFile ? [[windowFile.path, windowFile.text]] : []),
   ];
 }
 

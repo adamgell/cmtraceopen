@@ -345,21 +345,20 @@ function timelineWindowRequests({ records }: EvtxParseResult) {
   });
 }
 
-/** Records, coverage gaps and requests sent to the engine for this capture. */
-export function engineInput(parseResult: EvtxParseResult, scope = "full") {
+/** Canonical records, coverage gaps and session parameters. */
+export function engineInput(parseResult: EvtxParseResult) {
   return {
     records: parseResult.records,
     coverageGaps: parseResult.coverageGaps ?? [],
     chunkRecordLimit: ENGINE_CHUNK_RECORD_LIMIT,
     pageSize: ENGINE_PAGE_SIZE,
     sessionId: ENGINE_SESSION_ID,
-    timelineWindows: scope === "full" ? timelineWindowRequests(parseResult) : [],
   };
 }
 
 /** SHA-256 of the canonical (`JSON.stringify`, fixed key order) engine input. */
-export function engineInputSha256(parseResult: EvtxParseResult, scope = "full"): string {
-  return createHash("sha256").update(JSON.stringify(engineInput(parseResult, scope))).digest("hex");
+export function engineInputSha256(parseResult: EvtxParseResult): string {
+  return createHash("sha256").update(JSON.stringify(engineInput(parseResult))).digest("hex");
 }
 
 /** What the engine saw and answered for one capture; the file is written by the capture script. */
@@ -388,6 +387,20 @@ export interface EngineReplies {
   timelinePages: { offset: number; limit: number; page: EventLogAnalysisTimelinePage }[];
   timelineWindows: (ReturnType<typeof timelineWindowRequests>[number] & { window: EventLogAnalysisTimelineWindow })[];
   diagnosis: DiagnosisSummary;
+}
+
+/** Check the recorded requests in order against their native session and bounds. */
+export function windowsMatch(requests: ReturnType<typeof timelineWindowRequests>, replies: EngineReplies) {
+  const answers = replies.timelineWindows;
+  return Array.isArray(answers) && answers.length === requests.length &&
+    requests.every((request, i) => {
+      const answer = answers[i];
+      const window = answer?.window;
+      const keys = Object.keys(request) as (keyof typeof request)[];
+      return keys.every(key => answer?.[key] === request[key]) &&
+        window?.sessionId === ENGINE_SESSION_ID && window.revision === replies.finalize?.revision &&
+        window.startMs === request.startMs && window.endMs === request.endMs;
+    });
 }
 
 /** Preserve append order, record identities and the unread Security source in every scope. */
@@ -423,9 +436,18 @@ export function captureInputs(parseResult: EvtxParseResult) {
     { name: "triage", records: triage },
   ].map(({ name, records }) => {
     const stem = `./event-log-engine${name === "full" ? "" : `-${name}`}`;
+    const scoped = { ...parseResult, records, totalRecords: records.length };
+    const inputSha256 = engineInputSha256(scoped);
+    const timelineWindows = name === "full" ? timelineWindowRequests(scoped) : [];
     return {
       name,
-      parseResult: { ...parseResult, records, totalRecords: records.length },
+      parseResult: scoped,
+      inputSha256,
+      timelineWindows,
+      windowFile: name === "full" ? {
+        path: fileURLToPath(new URL(`${stem}-windows.json`, import.meta.url)),
+        text: JSON.stringify({ inputSha256, timelineWindows }, null, 2) + "\n",
+      } : null,
       inputPath: fileURLToPath(new URL(`${stem}-input.json`, import.meta.url)),
       repliesPath: fileURLToPath(new URL(`${stem}-replies.json`, import.meta.url)),
     };
@@ -434,10 +456,10 @@ export function captureInputs(parseResult: EvtxParseResult) {
 
 export function loadEngineReplays(parseResult: EvtxParseResult) {
   const replays: Record<string, { records: EvtxRecord[]; replies: EngineReplies }> = {};
-  for (const { name, parseResult: scoped, repliesPath } of captureInputs(parseResult)) {
+  for (const { name, parseResult: scoped, repliesPath, inputSha256: hash, timelineWindows, windowFile } of captureInputs(parseResult)) {
     const replies = JSON.parse(readFileSync(repliesPath, "utf8")) as EngineReplies;
-    const hash = engineInputSha256(scoped, name);
-    if (replies.provenance.inputSha256 !== hash || replies.sessionId !== ENGINE_SESSION_ID) {
+    if (replies.provenance.inputSha256 !== hash || replies.sessionId !== ENGINE_SESSION_ID ||
+      (windowFile && readFileSync(windowFile.path, "utf8") !== windowFile.text) || !windowsMatch(timelineWindows, replies)) {
       throw new Error(`Stale ${name} engine replies. Regenerate the Event Logs fixtures.`);
     }
     if (replays[hash]) throw new Error(`Duplicate engine input for ${name}`);

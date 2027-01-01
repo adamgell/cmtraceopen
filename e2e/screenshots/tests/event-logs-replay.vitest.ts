@@ -40,7 +40,15 @@ it("records the complete dock window and each widening step from the native time
     ["dockContext", 76, 91915, [5_000, 30_000, 120_000, 300_000]],
     ["viewportContext", 1098, 92206, [5_000, 30_000, 120_000, 300_000]],
   ] as const;
-  expect(input).toHaveProperty("timelineWindows", expect.any(Array));
+  const fields = ["records", "coverageGaps", "chunkRecordLimit", "pageSize", "sessionId"];
+  expect(Object.keys(input)).toEqual(fields);
+  for (const suffix of ["", "-brush", "-resize-start", "-resize-end", "-finding", "-triage"]) {
+    const bytes = readFileSync(`e2e/fixtures/event-log-engine${suffix}-input.json`);
+    const data = JSON.parse(bytes.toString("utf8"));
+    expect(Object.keys(data)).toEqual(fields);
+    const hash = createHash("sha256").update(bytes).digest("hex");
+    expect(hash).toBe(fixture.engineInputSha256(data));
+  }
   const { loadEngineReplays } = await import("../../fixtures/event-log-data");
   const full = loadEngineReplays(parsed)[fixture.engineInputSha256(parsed)];
   if (!full) throw new Error("Missing full event-log capture");
@@ -70,6 +78,11 @@ it("records the complete dock window and each widening step from the native time
         }),
       };
     });
+  });
+  const windows = JSON.parse(readFileSync("e2e/fixtures/event-log-engine-windows.json", "utf8"));
+  expect(windows).toEqual({
+    inputSha256: fixture.engineInputSha256(parsed),
+    timelineWindows: expected.map(({ window: _window, ...request }) => request),
   });
   expect(replies).toHaveProperty("timelineWindows", expected);
 });
