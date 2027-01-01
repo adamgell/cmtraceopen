@@ -66,6 +66,16 @@ describe("archive timeline input positions", () => {
     expect(resolveOriginRecords({ ...origin, inputOrdinal }, index)).toEqual({ kind: "unresolvedInput" });
   });
 
+  it.each([true, false])("distinguishes zero from a missing event ID at a submitted position (eventIdMissing=%s)", (eventIdMissing) => {
+    const row = { ...original, eventId: 0, eventIdMissing };
+    const citation = { ...origin, eventId: 0, eventIdMissing };
+    const index = buildOriginIndex([row], [row]);
+    expect(soleRecordForOrigin(citation, index)).toBe(row);
+    const opposite = { ...citation, eventIdMissing: !eventIdMissing };
+    expect(resolveOriginRecords(opposite, index)).toEqual({ kind: "unresolvedInput" });
+    expect(soleRecordForOrigin(opposite, index)).toBeNull();
+  });
+
   it.each([true, false])("distinguishes literal Unknown from providerMissing=%s", (providerMissing) => {
     const row = { ...original, providerMissing };
     const index = buildOriginIndex([row], [row]);

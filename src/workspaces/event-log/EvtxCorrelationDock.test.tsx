@@ -8,9 +8,12 @@ import type { LogEntry } from "../../types/log";
 import { buildEvtxVisualTokens, resolveToken } from "./evtx-visual-tokens";
 import EvtxCorrelationDock from "./EvtxCorrelationDock";
 import { useEvtxCorrelationStore } from "./evtx-correlation-store";
-import { eventItem, makeData, recordFor, rid, synthetic } from "./evtx-correlation-test-fixtures";
+import { coverageGapNotice, scopeDisclosure } from "./evtx-correlation-copy";
+import { CLEAR_GAPS, eventItem, makeData, recordFor, rid, synthetic } from "./evtx-correlation-test-fixtures";
+import { describeUnplaced, notPlacedLabel } from "./evtx-unplaced";
 import { DEFAULT_CORRELATION_WINDOW_DEPS as deps } from "./evtx-correlation-window";
 import { sanitizeLayout, useEvtxLayoutStore } from "./evtx-layout-store";
+import { formatCoverageGap } from "./evtx-coverage";
 import { useEvtxStore } from "./evtx-store";
 import { timelineOriginId } from "./unified-timeline";
 import { EvtxCorrelationProvider } from "./useEvtxCorrelation";
@@ -31,13 +34,16 @@ function prepareDock() {
   useEvtxCorrelationStore.getState().selectChain(null);
 }
 
-function show(partial = false, scenario?: "wrong total" | "event overdraw" | "bad entry" | "partial edges" | "six lanes") {
+function show(partial = false, scenario?: "wrong total" | "event overdraw" | "bad entry" | "partial edges" | "six lanes" | "missing computer", firstTimeOffsetMs = 0) {
   prepareDock();
   const timed = [recordFor(1), { ...recordFor(2), channel: "Linked" }, recordFor(120)];
   if (scenario === "six lanes") {
     timed.splice(2, 1, ...[3, 5, 6, 7].map((n) => ({ ...recordFor(n), channel: `Alpha${n}` })));
   }
-  const placed = timed.map(record => ({ ...record, activityId: record.id === 120 ? null : "key-pair" }));
+  const placed = timed.map(record => ({
+    ...record, activityId: record.id === 120 ? null : "key-pair",
+    ...(scenario === "missing computer" && record.id === 1 ? { computer: "Unknown", computerMissing: true } : {}),
+  }));
   const records = [...placed, { ...recordFor(4), timestampEpoch: null }];
   useEvtxStore.setState({ records, selectedRecordId: 1, isLoading: false, timeZoneMode: "utc" });
   const items = placed.map(({ id, timestampEpoch, channel, activityId }, inputOrdinal) => {
@@ -45,9 +51,14 @@ function show(partial = false, scenario?: "wrong total" | "event overdraw" | "ba
     if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
     return { ...item, origin: { ...item.origin, channel, inputOrdinal, activityId, stableId: rid(id).replace("System", channel) } };
   });
-  const linkedItem = items[1];
-  if (!linkedItem) throw new Error("Expected a linked event fixture");
-  const edges = [synthetic("pair", rid(1), linkedItem.origin.stableId)];
+  const [firstItem, linkedItem] = items;
+  if (!firstItem || !linkedItem) throw new Error("Expected linked event fixtures");
+  if (scenario === "missing computer") {
+    firstItem.timestampMs += firstTimeOffsetMs;
+    firstItem.origin.machine = null;
+    firstItem.origin.stableId = rid(1).replace("10:DESKTOP-01", "0:");
+  }
+  const edges = [synthetic("pair", firstItem.origin.stableId, linkedItem.origin.stableId)];
   if (scenario === "six lanes") {
     for (const item of items.slice(2)) {
       const edge = synthetic("pair", rid(1), item.origin.stableId);
@@ -150,6 +161,57 @@ it("draws the selected chain in its 75-second window and opens that chain", asyn
   expect(useEvtxCorrelationStore.getState().selectedChainId).toBe(chain.id);
 });
 
+it.each([false, true])("reopens Details on Enter for the already selected event (missing computer: %s)", async missing => {
+  show(false, missing ? "missing computer" : undefined);
+  await settle();
+  const panel = within(dock());
+  if (missing) {
+    expect(dock().querySelector("[data-connector]")).toBeNull();
+    expect(panel.queryByText(/^(Exact|Candidate)$/)).toBeNull();
+    expect(panel.queryByRole("button", open)).toBeNull();
+  } else {
+    expect(panel.getByRole("button", open)).toBeEnabled();
+  }
+  act(() => useEvtxLayoutStore.setState({ railTab: "insights" }));
+  const marker = within(dock()).getByRole("button", { name: /message 1, Selected$/ });
+  act(() => marker.focus());
+  expect(marker).toHaveFocus();
+  expect(useEvtxStore.getState().selectedRecordId).toBe(1);
+  // jsdom does not synthesize the native button click for Enter.
+  if (fireEvent.keyDown(marker, { key: "Enter" })) fireEvent.click(marker, { detail: 0 });
+  fireEvent.keyUp(marker, { key: "Enter" });
+  expect(useEvtxStore.getState().selectedRecordId).toBe(1);
+  expect(useEvtxLayoutStore.getState().railTab).toBe("details");
+});
+
+it.each([0, 1])("Enter verifies a nearby event without a computer (time offset: %i ms)", async offset => {
+  show(false, "missing computer", offset);
+  act(() => {
+    useEvtxStore.getState().setSelectedRecordId(2);
+    useEvtxLayoutStore.setState({ railTab: "insights" });
+  });
+  await settle();
+  const panel = within(dock());
+  expect(dock().querySelector("[data-connector]")).toBeNull();
+  expect(panel.queryByText(/^(Exact|Candidate)$/)).toBeNull();
+  expect(panel.queryByRole("button", open)).toBeNull();
+  expect(panel.getByRole("button", { name: /message 2, Selected$/ })).toBeVisible();
+  expect(useEvtxStore.getState().selectedRecordId).toBe(2);
+  expect(useEvtxLayoutStore.getState().railTab).toBe("insights");
+  if (offset !== 0) {
+    expect(panel.queryByRole("button", { name: /message 1,/ })).toBeNull();
+    return;
+  }
+  const marker = panel.getByRole("button", { name: /message 1, Nearby/ });
+  expect(marker).toBeVisible();
+  act(() => marker.focus());
+  expect(marker).toHaveFocus();
+  if (fireEvent.keyDown(marker, { key: "Enter" })) fireEvent.click(marker, { detail: 0 });
+  fireEvent.keyUp(marker, { key: "Enter" });
+  expect(useEvtxStore.getState().selectedRecordId).toBe(1);
+  expect(useEvtxLayoutStore.getState().railTab).toBe("details");
+});
+
 it("recenters, clears the prior chain and skips reads for an untimed selection", async () => {
   const { query } = show();
   await settle();
@@ -166,6 +228,8 @@ it("recenters, clears the prior chain and skips reads for an untimed selection",
   expect(query).toHaveBeenCalledTimes(2);
   expect(screen.queryByTestId("lane-plot")).toBeNull();
 });
+
+const unreadSourcesNote = "Some sources were not fully read, so entries may be missing from this window.";
 
 it.each(["filtered out", "access denied"])("limits the single-entry notice to this view when Security is %s", async (mode) => {
   prepareDock();
@@ -196,7 +260,105 @@ it.each(["filtered out", "access denied"])("limits the single-entry notice to th
   expect(query).toHaveBeenCalledWith("session", center.timestampEpoch - 75_000, center.timestampEpoch + 75_000, expect.any(Number));
   expect.soft(dock()).not.toHaveTextContent(/No other sources/);
   expect(dock()).toHaveTextContent("No other entries in this view within ±75 s.");
+  const panel = within(dock());
+  expect(panel.queryByRole("button", { name: "Retry window" })).toBeNull();
+  expect(dock()).not.toHaveTextContent(/could not load all coverage gap sources/i);
+  if (denied) expect(panel.getByText(unreadSourcesNote, { exact: false })).toBeVisible();
+  else expect(dock()).not.toHaveTextContent(unreadSourcesNote);
 });
+
+it.each([
+  "filtered exact", "filtered without links", "unread coverage metadata",
+  "partial manifest", "provider warning", "provider overflow", "provider overflow with denial",
+  "tailStop", "tailPollingFallback", "empty source", "unplaced", "clean",
+] as const)(
+  "distinguishes analysis coverage from a window read failure (%s)", async mode => {
+    prepareDock();
+    const filtered = mode.startsWith("filtered");
+    const linked = mode === "filtered exact";
+    const placed = [1, 2].map(id => ({ ...recordFor(id), activityId: linked ? "key-pair" : null }));
+    const submitted = mode === "unplaced" ? [...placed, { ...recordFor(4), timestampEpoch: null }] : placed;
+    const records = filtered
+      ? [...submitted, ...Array.from({ length: 7 }, (_, i) => ({ ...recordFor(i + 3), channel: "Security" }))]
+      : submitted;
+    useEvtxStore.setState({ records, selectedRecordId: 1, isLoading: false, selectedChannels: new Set(["System"]) });
+    if (mode === "partial manifest") {
+      useEvtxStore.setState({
+        sourceMode: "files",
+        sourceManifest: {
+          entries: [{ sourceId: "system", kind: "file", path: placed[0].sourceLabel }],
+          coverage: [{ kind: "limitReached", path: placed[0].sourceLabel, reason: "reader stopped at 10000 events" }],
+        },
+      });
+    } else if (mode === "provider warning") {
+      useEvtxStore.setState({
+        sourceMode: "live",
+        coverageDetails: [{ source: "System", kind: "provider", reason: "provider message unavailable" }],
+        coverageGaps: ["System: provider message unavailable"],
+      });
+    } else if (mode === "provider overflow" || mode === "provider overflow with denial") {
+      // Distinct record IDs survive deduplication and exceed the 256-gap diagnosis bound.
+      const warnings = Array.from({ length: 257 }, (_, index) => ({
+        source: "System", kind: "provider" as const, eventRecordId: index + 1, reason: "provider message unavailable",
+      }));
+      const denied = { source: "Security", kind: "accessDenied" as const, unreadChannel: "Security", reason: "Access denied" };
+      useEvtxStore.setState({
+        sourceMode: "live",
+        coverageDetails: mode === "provider overflow with denial" ? [...warnings, denied] : warnings,
+        coverageGaps: warnings.map(formatCoverageGap),
+      });
+    } else if (mode === "tailStop" || mode === "tailPollingFallback") {
+      const reason = mode === "tailStop"
+        ? "live tail stop failed (session unavailable)"
+        : "using polling after subscription was unsupported";
+      useEvtxStore.setState({ sourceMode: "live", tailCoverageGaps: [{ source: "System", kind: mode, reason }] });
+    } else if (mode === "empty source") {
+      useEvtxStore.setState({
+        sourceMode: "live", coverageDetails: [{ source: "Security", kind: "empty", reason: "no records" }],
+      });
+    }
+    const items = placed.map(({ id, timestampEpoch, activityId }, inputOrdinal) => {
+      const item = eventItem(id, timestampEpoch);
+      if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
+      return { ...item, origin: { ...item.origin, inputOrdinal, activityId } };
+    });
+    const edges = linked ? [synthetic("pair", rid(1), rid(2))] : [];
+    const scope = { visibleCount: submitted.length, loadedCount: records.length, textLogCount: 0 };
+    const unread = { ...CLEAR_GAPS, previewCut: true, sourceLoadFailed: true } as const;
+    const gaps = mode === "unread coverage metadata" ? unread : CLEAR_GAPS;
+    const unplacedList = { items: [], total: Number(mode === "unplaced") };
+    const data = { ...makeData({ items, edges, scope, gaps, unplacedList,
+      unplaced: { unplacedListComplete: unplacedList.total === 0 } }), inputRecords: submitted };
+    const status = { sessionId: "session", revision: 1, totalItems: 2, eventItems: 2, logItems: 0,
+      totalUnplaced: unplacedList.total };
+    vi.spyOn(deps, "queryWindow").mockImplementation(async (_, startMs, endMs) => ({
+      ...status, startMs, endMs, offset: 0, windowItems: 2, windowItemsBeforeCenter: 0,
+      items, omittedItems: 0, serializedBytes: 1024, nextOffset: null,
+    }));
+    render(<EvtxCorrelationProvider value={data}>
+      <EvtxCorrelationDock status={status} submitted={submitted} />
+    </EvtxCorrelationProvider>);
+    await settle();
+    const panel = within(dock());
+    expect(panel.getByRole("button", { name: /message 1, Selected$/ })).toBeVisible();
+    expect(panel.queryByRole("button", { name: "Retry window" })).toBeNull();
+    expect(dock()).not.toHaveTextContent(/could not read|incomplete window/i);
+    if (linked) expect(panel.getByText("Exact")).toBeVisible();
+    else expect(panel.queryByRole("button", open)).toBeNull();
+    const narrowed = scopeDisclosure({ visibleCount: 2, loadedCount: 9, textLogCount: 0 });
+    const missing = coverageGapNotice(unread);
+    if (!narrowed || !missing) throw new Error("Expected coverage notices for the fixture");
+    for (const [shown, text] of [
+      [filtered, narrowed.strengthNote],
+      [mode === "unread coverage metadata", missing],
+      [mode === "partial manifest" || mode === "provider overflow with denial", unreadSourcesNote],
+      [mode === "unplaced", notPlacedLabel(describeUnplaced({ items: [], total: 1 }))],
+    ] as const) {
+      if (shown) expect(panel.getByText(text, { exact: false })).toBeVisible();
+      else expect(dock()).not.toHaveTextContent(text);
+    }
+  },
+);
 
 it("withholds chain actions and keys when the window disagrees with the session total", async () => {
   const { query } = show(false, "wrong total");
@@ -212,6 +374,114 @@ it("withholds the chain when the first window contains more events than the sess
   expect(query).toHaveBeenCalledTimes(1);
   expect.soft(screen.queryByRole("button", open)).toBeNull();
   expect(dock()).not.toHaveTextContent("key-pair");
+});
+
+it.each([
+  ["event", false], ["event", true], ["log", false], ["log", true],
+  ["log", "one claim"], ["log", "both claims"], ["log", "disputed twin"], ["log", "missing owner"],
+  ["event", "recovered"], ["event", "disagreeing text"], ["event", "unknown offset"],
+] as const)("activates only the submitted archive %s copy (%s)", async (kind, mode) => {
+  const replaced = mode === true;
+  prepareDock();
+  const center = recordFor(1);
+  const source = kind === "log" ? "Setup.log" : "System.evtx";
+  const native = recordFor(7);
+  const invalidTime = mode === "disagreeing text" || mode === "unknown offset";
+  const iso = new Date(native.timestampEpoch + Number(mode === "disagreeing text")).toISOString();
+  const target = { ...native, id: 42, originKind: kind, sourceLabel: source,
+    ...(mode === "recovered" || invalidTime ? {
+      timestampEpoch: null, timestamp: mode === "unknown offset" ? iso.replace("Z", "-00:00") : iso,
+    } : {}),
+    ...(kind === "log" ? { eventId: 0, provider: "", computer: "", channel: source } : {}) };
+  const twin = { ...target, id: 43 };
+  const bothClaims = mode === "both claims" || mode === "disputed twin";
+  const submitted = mode === "one claim" || bothClaims ? [center, target, twin] : [center, target];
+  useEvtxStore.setState({
+    records: [twin, center, target], selectedRecordId: center.id, isLoading: false,
+    timeWindow: "all", selectedChannels: new Set([center.channel, target.channel]),
+  });
+  useEvtxLayoutStore.setState({ railTab: "insights" });
+  const anchor = eventItem(1, center.timestampEpoch);
+  const peer = eventItem(7, native.timestampEpoch);
+  if (anchor.origin.kind !== "event" || peer.origin.kind !== "event") throw new Error("Expected event fixtures");
+  anchor.origin.inputOrdinal = 0;
+  if (kind === "log") {
+    peer.logInput = { kind: "record", ordinal: 1 };
+    peer.origin = { kind, source, file: source, line: 7, recordId: 7, component: null, machine: null, bundle: null };
+  } else {
+    peer.origin = { ...peer.origin, source, inputOrdinal: 1,
+      stableId: rid(7).replace("source4:Live", `source${source.length}:${source}`) };
+  }
+  const items = [anchor, peer];
+  if (bothClaims) items.push({ ...peer, logInput: { kind: "record", ordinal: 2 } });
+  const status = { sessionId: "session", revision: 1, totalItems: submitted.length,
+    eventItems: kind === "log" ? 1 : 2, logItems: kind === "log" ? submitted.length - 1 : 0 };
+  const query = vi.spyOn(deps, "queryWindow").mockImplementation(async (_, startMs, endMs) => ({
+    ...status, startMs, endMs, offset: 0, windowItems: items.length,
+    windowItemsBeforeCenter: items.filter(item => item.timestampMs < (startMs + endMs) / 2).length,
+    items, omittedItems: 0, serializedBytes: 1024, nextOffset: null,
+  }));
+  const view = <EvtxCorrelationDock status={status} submitted={submitted} />;
+  if (mode === "disputed twin") {
+    const data = { ...makeData({ items, edges: [] }), inputRecords: submitted, currentDisputedOrdinals: new Set([2]) };
+    render(<EvtxCorrelationProvider value={data}>{view}</EvtxCorrelationProvider>);
+  } else render(view);
+  await settle();
+  if (invalidTime) {
+    const panel = within(dock());
+    expect(query).toHaveBeenCalledTimes(1);
+    expect(panel.getByRole("button", { name: /message 1, Selected$/ })).toBeVisible();
+    expect(panel.queryByRole("button", { name: /message 7,/ })).toBeNull();
+    expect(dock().querySelector("[data-connector]")).toBeNull();
+    expect(panel.queryByText(/^(Exact|Candidate)$/)).toBeNull();
+    expect(panel.queryByRole("button", open)).toBeNull();
+    expect(useEvtxStore.getState().selectedRecordId).toBe(center.id);
+    expect(useEvtxLayoutStore.getState().railTab).toBe("insights");
+    return;
+  }
+  const markers = within(dock()).getAllByRole("button", { name: /message 7, Nearby/ });
+  expect(markers).toHaveLength(mode === "both claims" ? 2 : 1);
+  const [marker] = markers;
+  if (!marker) throw new Error("Expected a nearby marker");
+  act(() => {
+    if (replaced) useEvtxStore.setState({ records: [twin, center, { ...target }] });
+    if (mode === "missing owner") useEvtxStore.setState({ records: [twin, center] });
+    fireEvent.click(marker);
+  });
+  const blocked = replaced || mode === "missing owner" || mode === "one claim" || mode === "disputed twin";
+  expect(useEvtxStore.getState().selectedRecordId).toBe(blocked ? center.id : target.id);
+  expect(useEvtxLayoutStore.getState().railTab).toBe(blocked ? "insights" : "details");
+  if (mode === "recovered") {
+    await settle();
+    const panel = within(dock());
+    const refusal = panel.queryAllByRole("status").find(node =>
+      /original (?:event|input) record could not be verified/i.test(node.textContent ?? ""),
+    );
+    expect(refusal).toBeUndefined();
+    expect(query).toHaveBeenNthCalledWith(2, "session", native.timestampEpoch - 75_000, native.timestampEpoch + 75_000, expect.any(Number));
+    expect(panel.getByRole("button", { name: /message 7, Selected$/ })).toBeVisible();
+  }
+  if (mode === "missing owner") {
+    expect(within(dock()).queryByRole("button", { name: /message 7, Nearby/ })).toBeNull();
+    act(() => useEvtxStore.setState({ records: [twin, center, target] }));
+    await settle();
+    const restored = within(dock()).getByRole("button", { name: /message 7, Nearby/ });
+    expect(dock()).not.toHaveTextContent(/original (?:log|input) record could not be verified/i);
+    expect(useEvtxStore.getState().selectedRecordId).toBe(center.id);
+    expect(useEvtxLayoutStore.getState().railTab).toBe("insights");
+    expect(query).toHaveBeenCalledTimes(1);
+    fireEvent.click(restored);
+    const state = useEvtxStore.getState();
+    expect(state.records.find(row => row.id === state.selectedRecordId)).toBe(target);
+    expect(useEvtxLayoutStore.getState().railTab).toBe("details");
+  }
+  if (mode === "one claim" || mode === "both claims") {
+    const refusal = within(dock()).queryAllByRole("status").find(node =>
+      /original (?:log|input) record could not be verified/i.test(node.textContent ?? ""),
+    );
+    if (mode === "one claim") expect(refusal).toBeVisible();
+    else expect(refusal).toBeUndefined();
+  }
 });
 
 it("excludes a standalone neighbor outside the submitted log inputs", async () => {
@@ -309,12 +579,99 @@ it("counts a connector hidden with its sixth lane as omitted", async () => {
   expect(dock()).toHaveTextContent(/1 markers? and 1 connectors? omitted/i);
 });
 
-it("discloses an incomplete window when the continuation fails", async () => {
-  show(true);
+it("keeps an absent analysis idle for a timed selection", async () => {
+  prepareDock();
+  const selected = recordFor(1);
+  useEvtxStore.setState({ records: [selected], selectedRecordId: selected.id, isLoading: false });
+  const query = vi.spyOn(deps, "queryWindow").mockRejectedValue(new Error("Unexpected read"));
+  render(<EvtxCorrelationDock status={null} submitted={[]} />);
   await settle();
-  expect(deps.queryTimelinePage).toHaveBeenCalled();
-  expect(dock()).toHaveTextContent(/incomplete|partial window/i);
-  expect(dock()).not.toHaveTextContent(/No other (?:sources|entries)/);
+  expect(dock()).toHaveTextContent("No current analysis is available.");
+  expect(dock()).not.toHaveAttribute("aria-busy", "true");
+  expect(query).not.toHaveBeenCalled();
+});
+
+it("reports a failed first read without inventing counts and retries the same window", async () => {
+  const { query } = show();
+  expect.soft(dock()).toHaveAttribute("aria-busy", "true");
+  await query.withImplementation(async () => { throw new Error("private-path.evtx"); }, async () => {
+    await settle();
+  });
+  const attempts = query.mock.calls.length;
+  expect(attempts).toBeGreaterThan(0);
+  expect(attempts).toBeLessThanOrEqual(6);
+  expect(deps.queryTimelinePage).not.toHaveBeenCalled();
+  expect(dock()).not.toHaveAttribute("aria-busy", "true");
+  expect.soft(within(dock()).getByRole("status")).toHaveTextContent(/could not read|failed to read|read failed|could not be read/i);
+  expect(dock()).not.toHaveTextContent(/private-path|\d+ of \d+|\d+ omitted|No other (?:sources|entries)/i);
+  fireEvent.click(within(dock()).getByRole("button", { name: "Retry window" }));
+  expect.soft(dock()).toHaveAttribute("aria-busy", "true");
+  await settle();
+  expect(query).toHaveBeenCalledTimes(attempts + 1);
+  expect(query.mock.calls[attempts]).toEqual(query.mock.calls[0]);
+  expect(dock()).not.toHaveAttribute("aria-busy", "true");
+  expect(within(dock()).queryByRole("button", { name: "Retry window" })).toBeNull();
+  expect(within(dock()).getByRole("button", open)).toBeEnabled();
+});
+
+it.each([
+  ["event", false], ["event", true], ["log", false], ["log", true],
+] as const)("checks the last timestamp before activating a nearby %s after a failed continuation (later row: %s)", async (kind, later) => {
+  prepareDock();
+  const center = recordFor(1);
+  const file = "Setup.log";
+  const target = { ...recordFor(2), originKind: kind,
+    ...(kind === "log" ? { sourceLabel: file, channel: file, eventId: 0, provider: "", computer: "" } : {}) };
+  const records = [center, target, recordFor(3), recordFor(4)];
+  useEvtxStore.setState({ records, selectedRecordId: center.id, isLoading: false, timeWindow: "all",
+    selectedChannels: new Set([center.channel, target.channel]) });
+  useEvtxLayoutStore.setState({ railTab: "insights" });
+  const items = records.slice(0, later ? 3 : 2).map((record, inputOrdinal) => {
+    const item = eventItem(record.id, record.timestampEpoch);
+    if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
+    if (record === target && kind === "log") {
+      item.logInput = { kind: "record", ordinal: inputOrdinal };
+      item.origin = { kind, file, source: file, line: 2, recordId: 2, component: null, machine: null, bundle: null };
+    } else item.origin.inputOrdinal = inputOrdinal;
+    return item;
+  });
+  const status = { sessionId: "session", revision: 1, totalItems: records.length,
+    eventItems: records.length - Number(kind === "log"), logItems: Number(kind === "log") };
+  vi.spyOn(deps, "queryWindow").mockImplementation(async (_, startMs, endMs) => ({
+    ...status, startMs, endMs, offset: 0, windowItems: records.length, windowItemsBeforeCenter: 0,
+    items, omittedItems: records.length - items.length, nextOffset: items.length, serializedBytes: 1024,
+  }));
+  const page = vi.spyOn(deps, "queryTimelinePage").mockRejectedValue(new Error("Continuation failed"));
+  render(<EvtxCorrelationDock status={status} submitted={records} />);
+  await settle();
+  expect(page).toHaveBeenCalled();
+  const panel = within(dock());
+  expect(panel.getByRole("status")).toHaveTextContent(`Read ${items.length} of 4.`);
+  const peer = panel.getByRole("button", { name: /message 2, Nearby/ });
+  expect(peer).toBeVisible();
+  fireEvent.click(peer);
+  expect(useEvtxStore.getState().selectedRecordId).toBe(later ? target.id : center.id);
+  expect(useEvtxLayoutStore.getState().railTab).toBe(later ? "details" : "insights");
+  if (!later) {
+    expect(peer).toBeVisible();
+    expect(panel.getByText(new RegExp(`The original ${kind} record could not be verified`))).toBeVisible();
+  }
+});
+
+it("reports the known window count and omissions when a continuation fails", async () => {
+  const { query } = show(true, "six lanes");
+  const page = vi.mocked(deps.queryTimelinePage).mockRejectedValue(new Error("private-page.evtx"));
+  await settle();
+  expect(page).toHaveBeenCalled();
+  expect(query.mock.calls.length + page.mock.calls.length).toBeLessThanOrEqual(6);
+  expect(dock()).not.toHaveAttribute("aria-busy", "true");
+  const notice = within(dock()).getByRole("status");
+  expect(notice).toHaveTextContent(/incomplete|partial window/i);
+  expect.soft(notice).toHaveTextContent(/failed|could not|unable to/i);
+  expect.soft(notice).toHaveTextContent(/1 of 6\b/i);
+  expect.soft(notice).toHaveTextContent(/5 (?:entries )?omitted/i);
+  expect(dock()).not.toHaveTextContent(/private-page|No other (?:sources|entries)/i);
+  expect(within(dock()).getByRole("button", { name: "Retry window" })).toBeEnabled();
 });
 
 it.each(["Retry window", "Close correlation dock"])("preserves keyboard focus when retrying with %s focused", async (name) => {
