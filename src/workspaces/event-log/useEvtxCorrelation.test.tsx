@@ -623,6 +623,25 @@ describe("items (the Correlation view and the Chains tab)", () => {
     expect(chain?.title).toBe("103 · message 3");
   });
 
+  it.each([false, true])("withholds a shared ID's link when unpositioned machines disagree (reversed: %s)", async reversed => {
+    const session = new FakeSession({ itemCount: 4, pairs: [[1, 3]] });
+    const first = itemAt(1);
+    if (first.origin.kind !== "event") throw new Error("expected event");
+    const other: TimelineItem = { ...first, origin: { ...first.origin, machine: "OTHER" } };
+    session.items[1] = reversed ? other : first;
+    session.items[2] = reversed ? first : other;
+    const props = session.props({ needItems: true });
+    const { result } = renderHook(() => useEvtxCorrelation(props));
+    await waitFor(() => expect(result.current.stage).toBe("ready"));
+    const candidates = result.current.origins?.get("item-1");
+    expect(candidates).toHaveLength(2);
+    expect(candidates).toEqual(expect.arrayContaining([first.origin, other.origin]));
+    expect(result.current.itemsById.has("item-1")).toBe(false);
+    for (const view of [result.current, result.current.counts]) {
+      expect(view?.model?.linkedPairs).toEqual([]);
+    }
+  });
+
   it("excludes a shared placed and unplaced ID from unplaced proof", async () => {
     const session = new FakeSession({ itemCount: 4, pairs: [[1, 3]], unplacedCount: 2 });
     const first = itemAt(1);
@@ -1951,16 +1970,51 @@ describe("items (the Correlation view and the Chains tab)", () => {
     expect(links.has(peer)).toBe(false);
   });
 
-  it.each(["same page", "split pages", "single occurrence"])("rechecks Details after retrying an unfinished peer group (%s)", async mode => {
+  it.each([
+    { mode: "same page", exact: false },
+    { mode: "same page OTHER second", exact: false },
+    { mode: "same page OTHER first", exact: false },
+    { mode: "split pages", exact: false },
+    { mode: "split pages OTHER second", exact: false },
+    { mode: "split pages OTHER first", exact: false },
+    { mode: "same page provider OTHER first", exact: false },
+    { mode: "same page provider OTHER second", exact: false },
+    { mode: "split pages provider OTHER first", exact: false },
+    { mode: "split pages provider OTHER second", exact: false },
+    { mode: "single occurrence", exact: true },
+    { mode: "unpositioned HOST", exact: true },
+    { mode: "unpositioned OTHER", exact: false },
+    { mode: "positioned OTHER", exact: false },
+    { mode: "unpositioned changed ActivityId", exact: false },
+    { mode: "unpositioned absent ActivityId", exact: true },
+    { mode: "unpositioned changed RelatedActivityId", exact: true },
+    { mode: "unpositioned process match", exact: true },
+    { mode: "unpositioned process changed PID", exact: false },
+    { mode: "unpositioned process changed start", exact: false },
+  ])("rechecks Details after retrying an unfinished peer group ($mode)", async ({ mode, exact }) => {
     const { detailLinks } = await import("./evtx-detail-context-model");
+    const process = mode.startsWith("unpositioned process");
+    const start = "1970-01-01T00:16:00Z";
     const setup = (revision: number) => {
       const session = new FakeSession({ revision, itemCount: 4, pairs: [[0, 1]] });
+      const edge = requireFixture(session.edges[0]);
+      if (process) {
+        edge.key = { kind: "processStart", value: `42|${start}` };
+        edge.evidence = edge.evidence.map(({ originId }) => ({ originId, field: edge.key.kind, value: edge.key.value }));
+      }
       const records = session.items.map(({ origin, timestampMs }, inputOrdinal) => {
         if (origin.kind !== "event") throw new Error("Expected an event fixture");
         origin.inputOrdinal = inputOrdinal;
-        origin.activityId = requireFixture(session.edges[0]).key.value;
+        if (process && inputOrdinal < 2) {
+          origin.processId = 42;
+          origin.processStartTime = start;
+        } else if (!process) origin.activityId = edge.key.value;
+        if (inputOrdinal === 1 && mode === "unpositioned changed RelatedActivityId") {
+          origin.relatedActivityId = "clean-related";
+        }
         return { ...recordFor(origin.recordId), computer: "HOST", eventId: origin.eventId,
-          timestampEpoch: timestampMs, activityId: origin.activityId };
+          timestampEpoch: timestampMs, activityId: origin.activityId ?? null, relatedActivityId: origin.relatedActivityId ?? null,
+          processId: origin.processId, processStartTime: origin.processStartTime ?? null };
       });
       const selected = requireFixture(session.items[0]);
       const peer = requireFixture(session.items[1]);
@@ -1970,21 +2024,47 @@ describe("items (the Correlation view and the Chains tab)", () => {
       return { session, selected, peer, targets, props };
     };
     const { session, selected, peer, targets, props } = setup(1);
+    const samePage = mode.startsWith("same page");
+    const splitPages = mode.startsWith("split pages");
+    const otherFirst = mode.endsWith("OTHER first");
+    const conflictingCopy = otherFirst || mode.endsWith("OTHER second");
+    const providerConflict = mode.includes("provider OTHER");
     const copy = { ...peer, origin: { ...peer.origin } };
+    if (conflictingCopy) {
+      if (copy.origin.kind !== "event") throw new Error("Expected an event fixture");
+      delete copy.origin.inputOrdinal;
+      if (providerConflict) copy.origin.provider = "Other";
+      else copy.origin.machine = "OTHER";
+    }
+    let interruptedPeer = peer;
+    if (providerConflict || mode.startsWith("unpositioned") || mode === "positioned OTHER") {
+      if (peer.origin.kind !== "event") throw new Error("Expected an event fixture");
+      const origin = { ...peer.origin };
+      if (mode !== "positioned OTHER") delete origin.inputOrdinal;
+      if (mode === "unpositioned OTHER" || mode === "positioned OTHER") origin.machine = "OTHER";
+      if (mode === "unpositioned changed ActivityId") origin.activityId = "conflicting-activity";
+      if (mode === "unpositioned absent ActivityId") delete origin.activityId;
+      if (mode === "unpositioned changed RelatedActivityId") origin.relatedActivityId = "conflicting-related";
+      if (mode === "unpositioned process changed PID") origin.processId = 43;
+      if (mode === "unpositioned process changed start") origin.processStartTime = "1970-01-01T00:16:01Z";
+      interruptedPeer = { ...peer, origin };
+    }
     const clean = requireFixture(session.deps().queryOriginItems);
     let interrupted = true;
     props.deps = { ...props.deps, queryOriginItems: async (sessionId, revision, ids, offset, occurrenceOffset) => {
       if (!interrupted) return clean(sessionId, revision, ids, offset, occurrenceOffset);
       expect(ids).toEqual(["item-0", "item-1"]);
       const page = { sessionId, revision, offset, occurrenceOffset, nextOffset: 1, omittedBy: "rows" as const, notFoundIds: [] };
+      const firstPeer = otherFirst ? copy : interruptedPeer;
+      const secondPeer = otherFirst ? interruptedPeer : copy;
       if (offset === 0) {
-        const items = mode === "same page" ? [selected, peer, copy] : [selected, peer];
+        const items = samePage ? [selected, firstPeer, secondPeer] : [selected, firstPeer];
         return { ...page, items, nextOccurrenceOffset: items.length - 1, serializedBytes: items.length * 100 };
       }
-      if (mode === "split pages" && occurrenceOffset === 1) {
-        return { ...page, items: [copy], nextOccurrenceOffset: 2, serializedBytes: 100 };
+      if (splitPages && occurrenceOffset === 1) {
+        return { ...page, items: [secondPeer], nextOccurrenceOffset: 2, serializedBytes: 100 };
       }
-      expect([offset, occurrenceOffset]).toEqual([1, mode === "single occurrence" ? 1 : 2]);
+      expect([offset, occurrenceOffset]).toEqual([1, samePage || splitPages ? 2 : 1]);
       throw new Error("peer continuation down");
     } };
     const { result, rerender } = renderHook((input: UseEvtxCorrelationOptions) => useEvtxCorrelation(input), { initialProps: props });
@@ -1995,12 +2075,30 @@ describe("items (the Correlation view and the Chains tab)", () => {
     act(() => result.current.retry());
     await waitFor(() => expect(result.current.scan.state).toBe("complete"));
     expect(result.current.itemsById.get("item-1")).toEqual(peer);
-    expect.soft(detailLinks(targets, result.current).get(peer)).toBe(mode === "single occurrence" ? "exact" : undefined);
+    expect.soft(detailLinks(targets, result.current).get(peer)).toBe(exact ? "exact" : undefined);
+    if (samePage || splitPages) {
+      for (const view of [result.current, result.current.counts]) {
+        expect.soft(view?.model?.linkedPairs).toHaveLength(conflictingCopy ? 0 : 1);
+      }
+    }
+    if (process || mode === "unpositioned changed ActivityId" || mode === "unpositioned absent ActivityId" ||
+        mode === "unpositioned changed RelatedActivityId") {
+      expect(result.current.origins?.get("item-1")).toEqual(peer.origin);
+      expect(result.current.linkIdentity?.conflictingIds.has("item-1")).toBe(false);
+      for (const view of [result.current, result.current.counts]) {
+        expect.soft(view?.model?.linkedPairs).toHaveLength(exact ? 1 : 0);
+      }
+    }
 
     const next = setup(2);
     rerender(next.props);
     await waitFor(() => expect(result.current).toMatchObject({ builtFor: next.targets.sessionKey, scan: { state: "complete" } }));
     expect(detailLinks(next.targets, result.current).get(next.peer)).toBe("exact");
+    if (conflictingCopy) {
+      for (const view of [result.current, result.current.counts]) {
+        expect(view?.model?.linkedPairs).toHaveLength(1);
+      }
+    }
   });
 
   it("keeps a paged activity conflict through a shorter clean retry until the revision changes", async () => {

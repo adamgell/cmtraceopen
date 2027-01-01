@@ -62,6 +62,7 @@ import {
   loadGapSources,
   loadLinkedItems,
   modelEdgeTotal,
+  samePreviewOrigin,
   sessionKeyOf,
   timelineTotalsMatch,
   type CorrelationLoadDeps,
@@ -79,7 +80,7 @@ import {
 } from "./evtx-correlation-gaps";
 import {
   citedLinkClaims, competingCitationDisagrees, consistentLinkIdentity, rememberCompetingCitations,
-  rememberPositionClaim, rememberSubmittedConflicts, type PositionClaim,
+  rememberPositionClaim, rememberSubmittedConflicts, rememberUnpositionedFields, type PositionClaim,
 } from "./evtx-detail-context-model";
 import { submittedEventTime } from "./evtx-time";
 import { linkPartnerCounts } from "./evtx-origin-links";
@@ -342,9 +343,20 @@ const EMPTY_RUN: RunState = {
   error: null,
 };
 
+type EventOrigin = Extract<TimelineItem["origin"], { kind: "event" }>;
+
+// Compare provenance even when one read lacks a position. Position, PID and citation
+// evidence have separate rules and an unpositioned observation cannot establish ownership.
+function eventProvenance(origin: EventOrigin): EventOrigin {
+  const { stableId, source, machine, bundle, channel, provider, providerMissing, eventId, eventIdMissing, recordId } = origin;
+  return { kind: "event", stableId, source, machine, bundle, channel, provider, providerMissing,
+    eventId, eventIdMissing, recordId, recordIdText: origin.recordIdText ?? String(recordId), processId: null };
+}
+
 /** Evidence that survives shorter retries without retaining earlier pages or rows. */
 interface RevisionEvidence {
   key: string;
+  eventProvenance: Map<string, { at: number; origin: EventOrigin; unresolvedConflict?: boolean }>;
   identityConflictIds: Set<string>;
   ambiguousPositionIds: Set<string>;
   conflictingFields: Map<number, readonly string[]>;
@@ -356,6 +368,18 @@ interface RevisionEvidence {
   disputedOrdinals: Set<number>;
   owners: Map<number, OrdinalOwner>;
   timedLogPositions?: TimedLogPositions;
+}
+
+function rememberVerifiedPosition(
+  evidence: RevisionEvidence, origin: EventOrigin, fields: Map<number, readonly string[]>,
+  cited?: ReturnType<typeof citedLinkClaims>,
+) {
+  rememberPositionClaim(evidence.positionClaims, evidence.firstOrdinalById, origin, fields,
+    evidence.identityConflictIds, evidence.ambiguousPositionIds, cited);
+  const id = origin.stableId;
+  if (evidence.eventProvenance.get(id)?.unresolvedConflict && evidence.firstOrdinalById.has(id)) {
+    evidence.identityConflictIds.add(id);
+  }
 }
 
 function snapshotLinkIdentity(
@@ -544,7 +568,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
 
     if (key !== null && revisionRef.current?.key !== key) {
       revisionRef.current = {
-        key, identityConflictIds: new Set(), ambiguousPositionIds: new Set(), conflictingFields: new Map(),
+        key, eventProvenance: new Map(), identityConflictIds: new Set(), ambiguousPositionIds: new Set(), conflictingFields: new Map(),
         positionClaims: new Map(), competingCitations: new Map(), disputedPairFields: new Map(), firstOrdinalById: new Map(),
         disputedOriginIds: new Set(), disputedOrdinals: new Set(),
         owners: options.owners ?? new Map(),
@@ -705,10 +729,12 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
 
     // Compare validated pages before interruption or a byte limit can discard their claims.
     // Retain only bounded identity fields and vetoes across interrupted loads.
-    const previewEvents = new Map<string, Extract<TimelineItem["origin"], { kind: "event" }>>();
+    const previewEvents = new Map<string, EventOrigin>();
+    const lookupEventIds = new Set<string>();
     const rememberIdentityConflicts = (
       rows: readonly TimelineItem[], fromPreview = false, cited?: ReturnType<typeof citedLinkClaims>,
     ) => {
+      let fieldsChanged = false;
       for (const { origin, timestampMs } of rows) {
         if (origin.kind !== "event") continue;
         const ordinal = origin.inputOrdinal;
@@ -722,20 +748,36 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
           if (status.totalEdges > 0 && record && time === timestampMs &&
             soleRecordForOrigin(origin, buildOriginIndex([record], options.inputRecords)) === record) {
             rememberSubmittedConflicts(cache.conflictingFields, ordinal, record, origin);
-            rememberPositionClaim(cache.positionClaims, cache.firstOrdinalById, origin,
-              cache.conflictingFields, cache.identityConflictIds, cache.ambiguousPositionIds, cited ?? cache.counts?.pagedClaims);
+            rememberVerifiedPosition(cache, origin, cache.conflictingFields, cited ?? cache.counts?.pagedClaims);
           }
         }
         const id = origin.stableId;
         const first = previewEvents.get(id);
-        if (origin.identityConflicts?.length || (first && !consistentLinkIdentity([first, origin]))) {
+        if (origin.identityConflicts?.length || (first?.inputOrdinal !== undefined &&
+            ordinal !== undefined && !consistentLinkIdentity([first, origin]))) {
           cache.identityConflictIds.add(id);
         }
-        if (fromPreview) {
-          if (first) cache.ambiguousPositionIds.add(id);
-          else previewEvents.set(id, origin);
+        const repeated = fromPreview ? first !== undefined : lookupEventIds.has(id);
+        if (repeated) cache.ambiguousPositionIds.add(id);
+        if (status.totalEdges > 0 && !cache.identityConflictIds.has(id)) {
+          const prior = cache.eventProvenance.get(id);
+          const provenance = eventProvenance(origin);
+          if (!prior) cache.eventProvenance.set(id, { at: timestampMs, origin: provenance });
+          else if (prior.at !== timestampMs || !samePreviewOrigin(prior.origin, provenance)) {
+            // Distinct events can share an unresolved ID until a position is verified.
+            if (repeated && !cache.firstOrdinalById.has(id) && prior.origin.machine === provenance.machine) {
+              prior.unresolvedConflict = true;
+            } else {
+              cache.identityConflictIds.add(id);
+            }
+          }
         }
+        if (ordinal === undefined && status.totalEdges > 0 && !cache.identityConflictIds.has(id) &&
+            rememberUnpositionedFields(cache.competingCitations, origin)) fieldsChanged = true;
+        if (!fromPreview) lookupEventIds.add(id);
+        else if (!first) previewEvents.set(id, origin);
       }
+      return fieldsChanged;
     };
     // Record conflicting positions before a shorter retry can replace this preview.
     let previewDuplicates: ReadonlySet<string> | undefined;
@@ -882,8 +924,6 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
             );
             rememberDisputes({ ...conflicts, observedProcessIds: new Map() });
           };
-          // Count occurrences across validated pages of this lookup only.
-          const lookupEventIds = new Set<string>();
           const extra = await loadLinkedItems({
             status,
             initialPage,
@@ -926,18 +966,17 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
               }
               const priorIdentityCount = cache.identityConflictIds.size;
               const priorAmbiguities = cache.ambiguousPositionIds.size;
-              rememberIdentityConflicts(rows, false, cited);
+              const fieldsChanged = rememberIdentityConflicts(rows, false, cited);
               // An unfinished group can already contradict a submitted record or a placed owner.
               const conflicts = conflictingOriginIds(
                 rows, [], [], undefined, cache.disputedOrdinals, cache.owners, options.inputRecords,
                 cache.timedLogPositions,
               );
-              let changed = cache.identityConflictIds.size !== priorIdentityCount;
+              let changed = fieldsChanged || cache.identityConflictIds.size !== priorIdentityCount;
               for (const { origin } of rows) {
                 if (origin.kind !== "event") continue;
-                if (lookupEventIds.has(origin.stableId)) cache.ambiguousPositionIds.add(origin.stableId);
-                lookupEventIds.add(origin.stableId);
-                if (origin.inputOrdinal !== undefined && rememberVerifiedFields(cache, origin.inputOrdinal)) changed = true;
+                const ordinal = origin.inputOrdinal ?? cache.firstOrdinalById.get(origin.stableId);
+                if (ordinal !== undefined && rememberVerifiedFields(cache, ordinal)) changed = true;
               }
               if (changed) applyLinkDisputes(cache);
               if (changed || cache.ambiguousPositionIds.size !== priorAmbiguities) publishLinkDisputes(cache);
@@ -1112,10 +1151,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
         const cached = cacheRef.current;
         const cited = cached?.key === key ? cached.counts?.pagedClaims : undefined;
         for (const { origin } of pendingRows) {
-          if (origin.kind === "event") rememberPositionClaim(
-            evidence.positionClaims, evidence.firstOrdinalById, origin, combined, evidence.identityConflictIds,
-            evidence.ambiguousPositionIds, cited,
-          );
+          if (origin.kind === "event") rememberVerifiedPosition(evidence, origin, combined, cited);
         }
         fields = combined;
       }

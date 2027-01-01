@@ -215,7 +215,23 @@ export function citedLinkClaims(rows: Iterable<CorrelationEvidenceRow>) {
   return claims;
 }
 
-export type PositionClaim = LinkClaim & { stableId: string };
+export type PositionClaim = LinkClaim & { stableId: string; disputedFields?: readonly string[] };
+
+/** An unpositioned observation can veto a citation, but cannot establish an endpoint. */
+export function rememberUnpositionedFields(known: Map<string, PositionClaim>, origin: EventOrigin) {
+  const prior = known.get(origin.stableId);
+  const claim = retainObservedFields(prior && { ...prior }, origin);
+  if (!claim) return false;
+  if (prior) {
+    const before = prior.disputedFields ?? [];
+    const fields = disputedClaimFields(before, prior, origin);
+    if (fields !== before) claim.disputedFields = fields;
+    else if (claim.processId === prior.processId &&
+      LINK_IDENTITY_FIELDS.every(field => claim[field] === prior[field])) return false;
+  }
+  known.set(origin.stableId, claim);
+  return true;
+}
 
 /** Keep one verified value per field for competing citations or a partial edge read. */
 export function rememberCompetingCitations(
@@ -244,6 +260,7 @@ export function rememberCompetingCitations(
 export function competingCitationDisagrees(row: CorrelationEvidenceRow, known: ReadonlyMap<string, PositionClaim>) {
   const claim = known.get(row.originId);
   if (!claim) return false;
+  if (claim.disputedFields?.includes(row.field)) return true;
   const cited = citedLinkClaims([row]).get(row.originId);
   if (!cited) return false;
   if (cited.processId != null && claim.processId != null && cited.processId !== claim.processId) return true;
@@ -300,6 +317,13 @@ export function retainObservedFields(claim: PositionClaim | undefined, origin: E
 export function rememberSubmittedConflicts(
   conflicts: Map<number, readonly string[]>, ordinal: number, record: LinkClaim, origin: LinkClaim,
 ) {
+  const prior = conflicts.get(ordinal) ?? [];
+  const fields = disputedClaimFields(prior, record, origin);
+  if (fields !== prior) conflicts.set(ordinal, fields);
+}
+
+function disputedClaimFields(prior: readonly string[], record: LinkClaim, origin: LinkClaim) {
+  let fields = prior;
   for (const field of LINK_IDENTITY_FIELDS) {
     const submitted = record[field];
     const observed = origin[field];
@@ -312,9 +336,9 @@ export function rememberSubmittedConflicts(
       if (expected === null || actual === null || expected === actual) continue;
     }
     const cited = field === "processStartTime" ? "processStart" : field;
-    const prior = conflicts.get(ordinal) ?? [];
-    if (!prior.includes(cited)) conflicts.set(ordinal, [...prior, cited]);
+    if (!fields.includes(cited)) fields = [...fields, cited];
   }
+  return fields;
 }
 
 function claimsAgree(id: string, claims: readonly LinkClaim[], conflicts?: Set<string>) {
