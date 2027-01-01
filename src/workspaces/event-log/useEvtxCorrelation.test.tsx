@@ -1869,6 +1869,58 @@ describe("items (the Correlation view and the Chains tab)", () => {
     expect(links.has(peer)).toBe(false);
   });
 
+  it.each(["same page", "split pages", "single occurrence"])("rechecks Details after retrying an unfinished peer group (%s)", async mode => {
+    const { detailLinks } = await import("./evtx-detail-context-model");
+    const setup = (revision: number) => {
+      const session = new FakeSession({ revision, itemCount: 4, pairs: [[0, 1]] });
+      const records = session.items.map(({ origin, timestampMs }, inputOrdinal) => {
+        if (origin.kind !== "event") throw new Error("Expected an event fixture");
+        origin.inputOrdinal = inputOrdinal;
+        origin.activityId = requireFixture(session.edges[0]).key.value;
+        return { ...recordFor(origin.recordId), computer: "HOST", eventId: origin.eventId,
+          timestampEpoch: timestampMs, activityId: origin.activityId };
+      });
+      const selected = requireFixture(session.items[0]);
+      const peer = requireFixture(session.items[1]);
+      const targets = { selected, selectedId: "item-0", submitted: records, observedProcessIds: undefined,
+        sessionKey: `${session.id}:${revision}`, peers: new Map([["item-1", peer]]), verifiedRows: new Set([selected, peer]) };
+      const props = session.props({ needItems: true, inputRecords: records, initialPage: session.page(0, 1) });
+      return { session, selected, peer, targets, props };
+    };
+    const { session, selected, peer, targets, props } = setup(1);
+    const copy = { ...peer, origin: { ...peer.origin } };
+    const clean = requireFixture(session.deps().queryOriginItems);
+    let interrupted = true;
+    props.deps = { ...props.deps, queryOriginItems: async (sessionId, revision, ids, offset, occurrenceOffset) => {
+      if (!interrupted) return clean(sessionId, revision, ids, offset, occurrenceOffset);
+      expect(ids).toEqual(["item-0", "item-1"]);
+      const page = { sessionId, revision, offset, occurrenceOffset, nextOffset: 1, omittedBy: "rows" as const, notFoundIds: [] };
+      if (offset === 0) {
+        const items = mode === "same page" ? [selected, peer, copy] : [selected, peer];
+        return { ...page, items, nextOccurrenceOffset: items.length - 1, serializedBytes: items.length * 100 };
+      }
+      if (mode === "split pages" && occurrenceOffset === 1) {
+        return { ...page, items: [copy], nextOccurrenceOffset: 2, serializedBytes: 100 };
+      }
+      expect([offset, occurrenceOffset]).toEqual([1, mode === "single occurrence" ? 1 : 2]);
+      throw new Error("peer continuation down");
+    } };
+    const { result, rerender } = renderHook((input: UseEvtxCorrelationOptions) => useEvtxCorrelation(input), { initialProps: props });
+    await waitFor(() => expect(result.current.scan.error).toBe("peer continuation down"));
+    expect(result.current.scan.progress).toMatchObject({ checkedIds: 1, retainedItems: 1 });
+    expect(result.current.itemsById.has("item-1")).toBe(false);
+    interrupted = false;
+    act(() => result.current.retry());
+    await waitFor(() => expect(result.current.scan.state).toBe("complete"));
+    expect(result.current.itemsById.get("item-1")).toEqual(peer);
+    expect.soft(detailLinks(targets, result.current).get(peer)).toBe(mode === "single occurrence" ? "exact" : undefined);
+
+    const next = setup(2);
+    rerender(next.props);
+    await waitFor(() => expect(result.current).toMatchObject({ builtFor: next.targets.sessionKey, scan: { state: "complete" } }));
+    expect(detailLinks(next.targets, result.current).get(next.peer)).toBe("exact");
+  });
+
   it("keeps a paged activity conflict through a shorter clean retry until the revision changes", async () => {
     const session = new FakeSession({ itemCount: 4, pairs: [[0, 1]] });
     const flagged = itemAt(1);

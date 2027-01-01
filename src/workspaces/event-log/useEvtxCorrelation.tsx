@@ -718,7 +718,10 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
         if (origin.identityConflicts?.length || (first && !consistentLinkIdentity([first, origin]))) {
           cache.identityConflictIds.add(id);
         }
-        if (fromPreview && !first) previewEvents.set(id, origin);
+        if (fromPreview) {
+          if (first) cache.ambiguousPositionIds.add(id);
+          else previewEvents.set(id, origin);
+        }
       }
     };
     // Record conflicting positions before a shorter retry can replace this preview.
@@ -866,6 +869,8 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
             );
             rememberDisputes({ ...conflicts, observedProcessIds: new Map() });
           };
+          // Count occurrences across validated pages of this lookup only.
+          const lookupEventIds = new Set<string>();
           const extra = await loadLinkedItems({
             status,
             initialPage,
@@ -907,6 +912,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
                 throw new Error("The origin lookup does not match this session or its inputs.");
               }
               const priorIdentityCount = cache.identityConflictIds.size;
+              const priorAmbiguities = cache.ambiguousPositionIds.size;
               rememberIdentityConflicts(rows, false, cited);
               // An unfinished group can already contradict a submitted record or a placed owner.
               const conflicts = conflictingOriginIds(
@@ -915,13 +921,13 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
               );
               let changed = cache.identityConflictIds.size !== priorIdentityCount;
               for (const { origin } of rows) {
-                if (origin.kind === "event" && origin.inputOrdinal !== undefined &&
-                    rememberVerifiedFields(cache, origin.inputOrdinal)) changed = true;
+                if (origin.kind !== "event") continue;
+                if (lookupEventIds.has(origin.stableId)) cache.ambiguousPositionIds.add(origin.stableId);
+                lookupEventIds.add(origin.stableId);
+                if (origin.inputOrdinal !== undefined && rememberVerifiedFields(cache, origin.inputOrdinal)) changed = true;
               }
-              if (changed) {
-                applyLinkDisputes(cache);
-                publishLinkDisputes(cache);
-              }
+              if (changed) applyLinkDisputes(cache);
+              if (changed || cache.ambiguousPositionIds.size !== priorAmbiguities) publishLinkDisputes(cache);
               if (!conflicts.disputedIds.size) {
                 if (conflicts.observedProcessIds.size) rememberDisputes(conflicts);
                 if (changed) update({ counts: cache.counts });
