@@ -306,17 +306,17 @@ fn push_policy_conflict(snapshot: &UpdateSnapshot, findings: &mut Vec<IntuneFind
             format!("{POLICY_FINDING_PREFIX}/conflict/{}", conflict.node),
             IntuneFindingSeverity::Error,
             IntuneFindingConfidence::High,
-            "Two policy sources contend for the same update setting",
+            "Multiple policy sources claim the same update setting",
             // The node and source count identify the conflict. Enrollment identifiers
             // remain available through the cited evidence.
             format!(
-                "{} was claimed by {} policy sources. The device applies one of them; the others are not in force.",
+                "{} was claimed by {} policy sources. The conflict alone cannot establish whether any source took effect.",
                 conflict.node,
                 conflict.policy_ids.len()
             ),
             &[
-                "Remove the overlapping assignment so a single source owns the node",
-                "Confirm which source won before assuming the intended value is active",
+                "Review the overlapping assignments and confirm who manages the Windows Update workload",
+                "Check the effective setting on the device to determine whether any policy took effect",
             ],
             conflict.evidence.clone(),
             Vec::new(),

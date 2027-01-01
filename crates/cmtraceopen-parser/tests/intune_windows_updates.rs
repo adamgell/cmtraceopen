@@ -9013,6 +9013,47 @@ fn reversal_of_the_same_bundle_produces_the_same_snapshot() {
     }
 }
 
+#[test]
+fn a_policy_conflict_does_not_establish_a_winner_under_configuration_manager() {
+    let scenario = "co-management-workload-not-owned-by-intune";
+    let manifest = load_json(&scenario_root(scenario).join("manifest.json"));
+    let mut bundle = privacy_setting_reports();
+    bundle.device = build_bundle(scenario, &manifest).device;
+    let snapshot = analyze_fixture(&bundle);
+    assert_eq!(
+        snapshot.policy_chain.state,
+        PolicyChainState::NotOwnedByIntune
+    );
+    let [conflict] = snapshot.policy_chain.conflicts.as_slice() else {
+        panic!("both reports must retain their shared conflict");
+    };
+    let id = format!("{POLICY_FINDING_PREFIX}/conflict/{}", conflict.node);
+    let finding = snapshot
+        .findings
+        .iter()
+        .find(|f| f.finding_id == id)
+        .unwrap();
+    assert_eq!(finding.evidence, conflict.evidence);
+    assert_eq!(
+        cited_evidence(&snapshot, &id),
+        ["report-conflict-a", "report-conflict-b"]
+    );
+    assert!(finding.summary.contains(&conflict.node));
+    assert!(!finding.recommended_checks.is_empty());
+    let checks = finding.recommended_checks.join(" ");
+    let diagnostic = format!("{} {checks}", finding.summary).to_ascii_lowercase();
+    for claim in [
+        "applies one of them",
+        "others are not in force",
+        "which source won",
+    ] {
+        assert!(
+            !diagnostic.contains(claim),
+            "unsupported winner claim: {diagnostic}"
+        );
+    }
+}
+
 /// A conflict finding names the actionable node without echoing enrollment identifiers.
 #[test]
 fn the_conflict_finding_does_not_echo_policy_ids() {
