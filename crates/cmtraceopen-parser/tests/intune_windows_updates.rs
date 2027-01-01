@@ -3674,6 +3674,48 @@ fn one_article_list_cannot_establish_two_different_installations() {
 }
 
 #[test]
+fn identical_malformed_revisions_preserve_a_guid_only_install() {
+    use cmtraceopen_parser::intune::device::windows::updates::{
+        NAMED_UPDATE_GUID, NAMED_UPDATE_REVISION,
+    };
+
+    for second in ["beta", "1", "alpha"] {
+        let mut bundle = single_install_event();
+        let event = &mut bundle.events[0];
+        event.message = None;
+        event.named_data.retain(|v| v.name == NAMED_UPDATE_GUID);
+        assert_eq!(event.named_data.len(), 1);
+        for value in ["alpha", second] {
+            event.named_data.push(IntuneNamedValue {
+                name: NAMED_UPDATE_REVISION.into(),
+                value: value.into(),
+            });
+        }
+        for _ in 0..2 {
+            let snapshot = analyze_fixture(&bundle);
+            let chain = &snapshot.update_chain;
+            if second == "alpha" {
+                assert_eq!(chain.state, UpdateChainState::Installed);
+                assert_eq!(chain.transactions.len(), 1);
+                let tx = &chain.transactions[0];
+                assert_eq!(tx.state, UpdateTransactionState::Installed);
+                assert_eq!(
+                    tx.key.update_id.as_deref(),
+                    Some("{aaaaaaaa-0000-0000-0000-000000000001}")
+                );
+                assert!(tx.key.revision.is_none());
+                assert!(tx.key.kb_article.is_none());
+            } else {
+                assert!(chain.transactions.is_empty(), "second={second}");
+                assert_eq!(chain.unkeyed_observations.len(), 1);
+                assert_ne!(chain.state, UpdateChainState::Installed);
+            }
+            bundle.events[0].named_data.reverse();
+        }
+    }
+}
+
+#[test]
 fn duplicate_update_keys_cannot_be_rescued_by_the_title_or_message() {
     use cmtraceopen_parser::intune::device::windows::updates::{
         NAMED_KB_ARTICLE_IDS, NAMED_UPDATE_GUID, NAMED_UPDATE_REVISION,
@@ -8135,6 +8177,49 @@ fn a_later_zero_count_detection_clears_a_failed_scan() {
 }
 
 #[test]
+fn an_undated_success_disputes_only_its_own_services_dated_scan_failure() {
+    use cmtraceopen_parser::intune::device::windows::updates::{
+        NAMED_SERVICE_GUID, NAMED_UPDATE_COUNT, NAMED_UPDATE_GUID,
+    };
+
+    let failed = format!("{UPDATE_FINDING_PREFIX}/scan-failed");
+    for same_service in [false, true] {
+        let mut bundle = keyed_zero_with_scan_peer(3);
+        let success = &mut bundle.events[1];
+        success.context.source_timestamp = None;
+        success.named_data.retain(|v| v.name != NAMED_UPDATE_GUID);
+        success
+            .named_data
+            .iter_mut()
+            .find(|v| v.name == NAMED_UPDATE_COUNT)
+            .unwrap()
+            .value = "1".into();
+        if !same_service {
+            success
+                .named_data
+                .iter_mut()
+                .find(|v| v.name == NAMED_SERVICE_GUID)
+                .unwrap()
+                .value = "9482f4b4-e343-43b6-b170-9a65bc822c77".into();
+        }
+        for _ in 0..2 {
+            let snapshot = analyze_fixture(&bundle);
+            let chain = &snapshot.update_chain;
+            assert_eq!(chain.unkeyed_observations.len(), 2);
+            if same_service {
+                assert_eq!(chain.state, UpdateChainState::InsufficientEvidence);
+                assert!(chain.active_unkeyed_scan.is_none());
+                assert!(!snapshot.findings.iter().any(|f| f.finding_id == failed));
+            } else {
+                assert_eq!(chain.state, UpdateChainState::ScanFailed);
+                assert_eq!(cited_evidence(&snapshot, &failed), ["wu-25"]);
+            }
+            bundle.events.reverse();
+        }
+    }
+}
+
+#[test]
 fn simultaneous_failed_and_successful_detections_cannot_be_ordered_by_evidence_id() {
     for count in ["1", "0"] {
         for id in ["a-success", "z-success"] {
@@ -9095,7 +9180,22 @@ fn policy_delivery_retry_bundle() -> UpdateEvidenceBundle {
 
 #[test]
 fn policy_delivery_retry_supersedes_the_earlier_failure_but_keeps_its_history() {
+    assert_applied_retry(policy_delivery_retry_bundle());
+}
+
+#[test]
+fn policy_delivery_retry_can_omit_the_setting_id_for_the_same_concrete_uri() {
     let mut bundle = policy_delivery_retry_bundle();
+    let uri = "./Device/Vendor/MSFT/Policy/Config/Update/DeferQualityUpdatesPeriodInDays";
+    for report in &mut bundle.setting_reports {
+        report.setting_uri = Some(uri.into());
+    }
+    bundle.setting_reports[0].setting_id = Some("DeferQualityUpdatesPeriodInDays".into());
+    bundle.setting_reports[1].setting_id = None;
+    assert_applied_retry(bundle);
+}
+
+fn assert_applied_retry(mut bundle: UpdateEvidenceBundle) {
     for _ in 0..2 {
         let snapshot = analyze_fixture(&bundle);
         assert_eq!(snapshot.policy_chain.observations.len(), 2);

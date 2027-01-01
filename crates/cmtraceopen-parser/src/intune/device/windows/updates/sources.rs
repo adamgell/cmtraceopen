@@ -453,13 +453,21 @@ fn agreed_field(
 ) -> Result<Option<String>, ()> {
     let mut values = named_data
         .iter()
-        .filter(|field| field.name.eq_ignore_ascii_case(name))
-        .map(|field| normalize(&field.value));
-    let first = values.next().flatten();
-    if values.any(|other| first.is_none() || other != first) {
-        return Err(());
+        .filter(|field| field.name.eq_ignore_ascii_case(name));
+    let Some(first) = values.next() else {
+        return Ok(None);
+    };
+    let normalized = normalize(&first.value);
+    for other in values {
+        // Repeating identical malformed revision text supplies no revision.
+        if name == NAMED_UPDATE_REVISION && other.value == first.value {
+            continue;
+        }
+        if normalized.is_none() || normalize(&other.value) != normalized {
+            return Err(());
+        }
     }
-    Ok(first)
+    Ok(normalized)
 }
 
 /// A conflicting article cannot establish a transaction. An independent

@@ -490,10 +490,13 @@ fn delivery_key(reading: &PolicyObservation) -> Option<(String, String, String)>
         let name = name.trim_end_matches('/');
         !matches!(name, "" | "update" | "area=update") && !name.ends_with("/update")
     };
-    if !concrete(&uri) && !concrete(&id) {
-        return None;
+    if concrete(&uri) {
+        Some((policy, uri, String::new()))
+    } else if concrete(&id) {
+        Some((policy, String::new(), id))
+    } else {
+        None
     }
-    Some((policy, uri, id))
 }
 
 /// Select delivery evidence without removing history from the public chain.
@@ -1267,6 +1270,7 @@ fn scan_signals(observations: &[UpdateObservation], within_transaction: bool) ->
     let mut failures = BTreeMap::new();
     let mut unresolved_failure = None;
     let mut successes = BTreeMap::new();
+    let mut undated_successes = BTreeSet::new();
     let mut pending_positive = BTreeMap::new();
     let mut empty_at = None;
     let mut unkeyed_empty = None;
@@ -1295,8 +1299,21 @@ fn scan_signals(observations: &[UpdateObservation], within_transaction: bool) ->
             continue;
         }
         let opposes_empty = failed || positive;
+        let in_scope = within_transaction || unkeyed;
+        let service = verified_scan_service(reading);
+        // Only genuinely absent fields may share the unnamed service history.
+        let invalid_service = service.is_none()
+            && reading
+                .named_data
+                .iter()
+                .any(|field| field.name.eq_ignore_ascii_case(NAMED_SERVICE_GUID));
+        let service_success =
+            (succeeded || empty) && !invalid_service && (in_scope || service.is_some());
         let Some(at) = context_instant(&reading.context) else {
             unplaced_contrary |= opposes_empty;
+            if service_success {
+                undated_successes.insert(service);
+            }
             continue;
         };
         let reference = &reading.context.evidence_ref;
@@ -1309,18 +1326,9 @@ fn scan_signals(observations: &[UpdateObservation], within_transaction: bool) ->
             }
         }
 
-        // Keyed failures belong only to their own transaction. Device-level
-        // failures can also be resolved by a keyed success on a verified service.
-        let in_scope = within_transaction || unkeyed;
-        // The classifier validates the template and all repeated GUIDs. Only
-        // genuinely absent fields may share the unnamed service history.
-        let field = reading
-            .named_data
-            .iter()
-            .find(|field| field.name.eq_ignore_ascii_case(NAMED_SERVICE_GUID));
         // A service match alone cannot resolve a failure whose supplied
         // update identity is disputed.
-        if (failed && unresolved_scope) || (field.is_some() && reading.source.is_none()) {
+        if (failed && unresolved_scope) || invalid_service {
             // A positive event 26 with an unverifiable service cannot be
             // placed on a service timeline for a later zero to resolve.
             unplaced_contrary |= positive && reading.event_id == Some(26);
@@ -1329,7 +1337,6 @@ fn scan_signals(observations: &[UpdateObservation], within_transaction: bool) ->
             }
             continue;
         }
-        let service = verified_scan_service(reading);
         if let Some(id) = &service {
             if positive {
                 pending_positive.insert(id.clone(), at);
@@ -1341,7 +1348,7 @@ fn scan_signals(observations: &[UpdateObservation], within_transaction: bool) ->
             if in_scope {
                 failures.insert(service, (at, reference));
             }
-        } else if (succeeded || empty) && (in_scope || service.is_some()) {
+        } else if service_success {
             successes.insert(service, at);
         }
     }
@@ -1352,8 +1359,10 @@ fn scan_signals(observations: &[UpdateObservation], within_transaction: bool) ->
         || failures
             .iter()
             .any(|(service, (at, _))| Some(at) >= successes.get(service));
+    // An undated success disputes a current failure but cannot establish recovery.
     let scan_failed = failures
         .into_iter()
+        .filter(|(service, _)| !undated_successes.contains(service))
         .filter_map(|(service, (at, reference))| {
             (Some(&at) > successes.get(&service)).then_some((at, reference))
         })
