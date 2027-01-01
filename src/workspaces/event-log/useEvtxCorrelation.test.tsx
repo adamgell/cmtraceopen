@@ -7,7 +7,7 @@
 import { useLayoutEffect } from "react";
 import { requireFixture } from "../../test-utils/require-fixture";
 import { act, cleanup, render, renderHook, screen, waitFor } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
   EventLogAnalysisEdgePage,
   EventLogAnalysisSessionStatus,
@@ -28,6 +28,10 @@ import {
   type UseEvtxCorrelationOptions,
 } from "./useEvtxCorrelation";
 import { timelineOriginId, type TimelineCorrelationEdge, type TimelineCoverageGap, type TimelineItem } from "./unified-timeline";
+
+vi.mock("@tauri-apps/api/event", () => ({
+  listen: vi.fn().mockResolvedValue(() => undefined),
+}));
 
 afterEach(cleanup);
 
@@ -3022,6 +3026,99 @@ describe("items (the Correlation view and the Chains tab)", () => {
     });
   });
 
+  it("vetoes a timed event's ActivityId partner when its unplaced peer reports an identity conflict", async () => {
+    const inputRecords = [
+      { ...recordFor(1), computer: "HOST", eventId: 100, activityId: "k0", timestampEpoch: itemAt(0).timestampMs },
+      { ...recordFor(10_001), computer: "HOST", eventId: 100, activityId: "k0", timestamp: "", timestampEpoch: null },
+    ];
+    const { result, rerender } = renderHook(input => useEvtxCorrelation(input), { initialProps: NONE });
+    for (const [revision, flagged, expected] of [[1, false, 1], [1, true, 0], [1, false, 0], [2, false, 1]] as const) {
+      const session = new FakeSession({ revision, itemCount: 1, unplacedCount: 1, pairs: [[0, 10_000]] });
+      const initialPage = session.page();
+      const timed = requireFixture(initialPage.items[0]);
+      const peer = requireFixture(initialPage.unplacedPreview[0]);
+      if (timed.origin.kind !== "event" || peer.origin.kind !== "event") throw new Error("Expected event fixtures");
+      timed.origin = { ...timed.origin, inputOrdinal: 0, activityId: "k0" };
+      peer.origin = { ...peer.origin, inputOrdinal: 1, activityId: "k0" };
+      if (flagged) peer.origin = { ...peer.origin, identityConflicts: ["activityId"] };
+      rerender(session.props({ needItems: true, inputRecords, initialPage }));
+      await waitFor(() => {
+        expect(result.current.stage).toBe("ready");
+        expect(result.current.unplacedList?.items).toBe(initialPage.unplacedPreview);
+      });
+      expect(result.current.itemsById.has("item-10000")).toBe(false);
+      for (const view of [result.current, requireFixture(result.current.counts)]) {
+        expect.soft(view.linkPartners.get("item-0") ?? 0).toBe(expected);
+        expect.soft(view.model?.linkedPairs).toHaveLength(expected);
+      }
+    }
+  });
+
+  it.each([
+    [true, false], [false, false], [true, true], [false, true],
+  ] as const)("retains an unplaced identity flag observed while edge paging is idle (enabled %s, started active %s)", async (initiallyEnabled, startActive) => {
+    const inputRecords = [0, 1, 2, 10_000].map((index, ordinal) => ({
+      ...recordFor(index + 1), computer: "HOST", eventId: 100 + index % 50,
+      activityId: ordinal === 0 || ordinal === 3 ? "k0" : "k1",
+      ...(ordinal === 3 ? { timestamp: "", timestampEpoch: null } : { timestampEpoch: itemAt(index).timestampMs }),
+    }));
+    const initialProps: UseEvtxCorrelationOptions = { ...NONE, enabled: initiallyEnabled };
+    const { result, rerender } = renderHook(input => useEvtxCorrelation(input), { initialProps });
+    for (const [revision, idle] of [[1, true], [1, false], [2, true], [2, false]] as const) {
+      const session = new FakeSession({ revision, itemCount: 3, unplacedCount: 1, previewEdges: 0,
+        pairs: [[0, 10_000], [1, 2]] });
+      const initialPage = session.page();
+      initialPage.items.forEach(({ origin }, inputOrdinal) => {
+        Object.assign(origin, { inputOrdinal, activityId: requireFixture(inputRecords[inputOrdinal]).activityId });
+      });
+      const peer = requireFixture(initialPage.unplacedPreview[0]);
+      if (peer.origin.kind !== "event") throw new Error("Expected an event fixture");
+      peer.origin = { ...peer.origin, inputOrdinal: 3, activityId: "k0" };
+      if (idle && revision === 1) peer.origin = { ...peer.origin, identityConflicts: ["activityId"] };
+      const deps = session.deps();
+      const queryGapSources = vi.fn(requireFixture(deps.queryGapSources));
+      const props = session.props({ inputRecords, initialPage, deps: { ...deps, queryGapSources } });
+      if (startActive && idle && revision === 1) {
+        session.sleepGate = gate();
+        rerender({ ...props, enabled: true, needItems: true, allowEdgePaging: true });
+        await waitFor(() => expect(session.sleeps).toContain(CORRELATION_SETTLE_MS));
+      }
+      rerender({ ...props, enabled: !idle || initiallyEnabled, needItems: !idle,
+        allowEdgePaging: !idle || (startActive && !initiallyEnabled) });
+      if (idle) {
+        await act(async () => undefined);
+        if (session.sleepGate) {
+          expect.soft(result.current.currentLinkDisputes?.ids).toEqual(new Set(["item-10000"]));
+          act(() => session.sleepGate?.open());
+          await act(async () => undefined);
+        }
+        // Grouped consumes the published IDs even while the correlation model is idle.
+        if (revision === 1) {
+          expect.soft(result.current.currentLinkDisputes?.ids).toEqual(new Set(["item-10000"]));
+          const remember = requireFixture(result.current.rememberLinkConflicts);
+          act(() => remember(new Set(["item-10000"])));
+          expect.soft(result.current.currentLinkDisputes?.ids).toEqual(new Set(["item-10000"]));
+        } else {
+          expect(result.current.currentLinkDisputes?.ids.size ?? 0).toBe(0);
+        }
+        expect(session.edgeCalls).toEqual([]);
+        expect(session.originCalls).toEqual([]);
+        expect(queryGapSources).not.toHaveBeenCalled();
+        expect(result.current.counts).toBeNull();
+        continue;
+      }
+      await waitFor(() => {
+        expect(result.current.stage).toBe("ready");
+        expect(result.current.unplacedList?.items).toBe(initialPage.unplacedPreview);
+      });
+      for (const view of [result.current, requireFixture(result.current.counts)]) {
+        expect(view.linkPartners.get("item-1")).toBe(1);
+        expect.soft(view.linkPartners.get("item-0") ?? 0).toBe(revision === 1 ? 0 : 1);
+        expect.soft(view.model?.linkedPairs).toHaveLength(revision === 1 ? 1 : 2);
+      }
+    }
+  });
+
   it("gives the join the unplaced origins of the model's own page", async () => {
     const session = new FakeSession({ itemCount: 50, pairs: [[1, 2]], unplacedCount: 3 });
     const props = session.props({ needItems: true });
@@ -3160,6 +3257,81 @@ describe("the displayed Not placed list", () => {
 describe("a session that changes", () => {
   const pairsOf = (count: number): [number, number][] =>
     Array.from({ length: count }, (_, i) => [i * 2, i * 2 + 1]);
+
+  it.each([
+    ["explicit flag", "k100", "k100", false],
+    ["preview contradicts", "k100", "other", false],
+    ["submission contradicts", "other", "k100", false],
+    ["both contradict", "other", "other", false],
+    ["preview absent", "k100", null, true],
+    ["submission absent", null, "k100", true],
+    ["both absent", null, null, true],
+    ["both agree", "k100", "k100", true],
+  ] as const)("checks the untimed 101st pair through a clean edge retry (%s)", async (mode, submitted, preview, allowed) => {
+    const { withSelectedChain } = await import("./evtx-correlation-actions");
+    const cleanRecords = Array.from({ length: 202 }, (_, ordinal) => {
+      const index = ordinal < 200 ? ordinal : 10_000 + ordinal - 200;
+      return { ...recordFor(index + 1), computer: "HOST", eventId: 100 + index % 50,
+        activityId: `k${Math.floor(ordinal / 2)}`, timestampEpoch: ordinal < 200 ? itemAt(index).timestampMs : null };
+    });
+    const observedRecords = submitted === "k100" ? cleanRecords : cleanRecords.map((record, ordinal) =>
+      ordinal === 201 ? { ...record, activityId: submitted } : record);
+    const observedRevision = observedRecords === cleanRecords ? 1 : 2;
+    const { result, rerender } = renderHook(input => useEvtxCorrelation(input), { initialProps: NONE });
+    let chainId = "";
+    for (const step of ["clean", "observed", "retry", "new revision"] as const) {
+      const checking = step === "observed" || step === "retry";
+      const inputRecords = checking ? observedRecords : cleanRecords;
+      const revision = checking ? observedRevision : step === "clean" ? 1 : observedRevision + 1;
+      const session = new FakeSession({ revision, itemCount: 200,
+        pairs: [...pairsOf(100), [10_000, 10_001]], unplacedCount: 2, previewEdges: 100 });
+      const tail = requireFixture(session.edges[100]);
+      expect(tail.key).toEqual({ kind: "activityId", value: "k100" });
+      expect(tail.evidence).toEqual(["item-10000", "item-10001"].map(originId =>
+        ({ originId, field: "activityId", value: "k100" })));
+      tail.strength = "candidate";
+      const initialPage = session.page();
+      [...initialPage.items, ...initialPage.unplacedPreview].forEach(({ origin }, inputOrdinal) => {
+        if (origin.kind !== "event") throw new Error("Expected an event fixture");
+        origin.inputOrdinal = inputOrdinal;
+        origin.activityId = requireFixture(cleanRecords[inputOrdinal]).activityId;
+        if (step === "observed" && inputOrdinal === 201) {
+          if (preview === null) delete origin.activityId;
+          else origin.activityId = preview;
+          if (mode === "explicit flag") origin.identityConflicts = ["activityId"];
+        }
+      });
+      if (step === "retry") session.failEdgePages.remaining = 99;
+      rerender(session.props({ needItems: true, inputRecords, initialPage }));
+      if (step === "retry") {
+        await waitFor(() => {
+          expect(result.current.stage).toBe("ready");
+          expect(result.current.edges.error).toBe("edges down");
+        });
+        session.failEdgePages.remaining = 0;
+        act(() => result.current.retry());
+      }
+      await waitFor(() => {
+        expect(result.current.stage).toBe("ready");
+        expect(result.current.unplacedList?.items).toBe(initialPage.unplacedPreview);
+        expect(result.current.edges).toMatchObject({ complete: true, loaded: 101 });
+      });
+      const visible = !checking || allowed;
+      for (const view of [result.current, requireFixture(result.current.counts)]) {
+        expect.soft(view.model?.counts, step).toMatchObject({ exact: 100, candidate: visible ? 1 : 0 });
+        expect.soft(view.model?.beyondCap ?? [], step).toHaveLength(visible ? 1 : 0);
+      }
+      if (step === "clean") chainId = requireFixture(result.current.model?.beyondCap?.[0]).id;
+      const displayed = withSelectedChain(result.current, { chainId });
+      if (visible) {
+        expect(displayed.model?.chains[100]).toMatchObject({ id: chainId, memberIds: [],
+          unresolvedMemberIds: ["item-10000", "item-10001"] });
+      } else {
+        expect.soft(displayed.model?.chains, step).toHaveLength(100);
+        expect.soft(displayed.model?.chains.some(row => row.id === chainId), step).toBe(false);
+      }
+    }
+  });
 
   it("keeps the previous model, marked updating, while the next session is built, and replaces it when it is in", async () => {
     const a = new FakeSession({ itemCount: 100, pairs: pairsOf(3), id: "00000000-0000-4000-8000-0000000008a1" });

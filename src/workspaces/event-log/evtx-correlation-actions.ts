@@ -4,7 +4,8 @@ import { chainTitle } from "./evtx-correlation-view-model";
 import type { EvtxRecordScopeCounts } from "./evtx-filter";
 import { archiveRecordForEvidence, describeScopeCounts } from "./evtx-insights-data";
 import { evtxViewTabId, useEvtxLayoutStore } from "./evtx-layout-store";
-import { archivedIdentityMatches, buildOriginIndex } from "./evtx-origin-record";
+import { submittedEventTime } from "./evtx-time";
+import { archivedIdentityMatches, buildOriginIndex, soleRecordForOrigin } from "./evtx-origin-record";
 import { scopeForChain, withholdDisputedOrigins } from "./evtx-origin-scope";
 import { useEvtxStore } from "./evtx-store";
 import type { EvtxRecord } from "./types";
@@ -23,7 +24,24 @@ export function withSelectedChain(data: EvtxCorrelationData, target: ChainSelect
     return data;
   }
   const extra = resolveOmittedChain(model, target, data.itemsById);
-  if (!extra || extra.rejectedEvidence || !extra.memberIds.length) return data;
+  if (!extra || extra.rejectedEvidence) return data;
+  if (!extra.memberIds.length) {
+    const { unplaced, unplacedList, origins } = data;
+    if (!unplaced.scanComplete || !unplaced.unplacedListComplete || !unplacedList || !origins ||
+        !extra.unresolvedMemberIds.length) return data;
+    const verified = new Set(unplacedList.items
+      .filter(row => !unplacedList.disputedRows?.has(row))
+      .map(row => row.origin));
+    for (const id of extra.unresolvedMemberIds) {
+      const origin = origins.get(id);
+      if (!unplaced.unplacedIds.has(id) || data.duplicateOriginIds?.has(id) || !origin ||
+          Array.isArray(origin) || origin.kind !== "event" || origin.inputOrdinal === undefined ||
+          data.currentDisputedOrdinals?.has(origin.inputOrdinal) || !verified.has(origin)) return data;
+      const record = data.inputRecords[origin.inputOrdinal];
+      if (!record || submittedEventTime(record) !== null ||
+          soleRecordForOrigin(origin, buildOriginIndex([record], data.inputRecords)) !== record) return data;
+    }
+  }
   return { ...data, model: { ...model, chains: [...model.chains, extra], omittedCount: model.omittedCount - 1 } };
 }
 
