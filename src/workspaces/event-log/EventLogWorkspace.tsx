@@ -671,13 +671,14 @@ export function EventLogWorkspace() {
       windowOnly ? new Map(firstPageClaims?.owners) : firstPageClaims?.owners, snapshot.records,
       windowOnly ? new Map(firstPageClaims?.timedLogPositions) : firstPageClaims?.timedLogPositions,
     );
-    if (windowOnly && fields.size) rememberLinkConflicts?.(new Set(), fields);
-    if (!windowOnly && status.totalEdges > 0 && rememberLinkConflicts) {
+    if (status.totalEdges > 0 && rememberLinkConflicts) {
       const ids = new Set<string>();
       const verified = new Set<TimelineItem>();
       for (const item of page.items) {
         const { origin } = item;
         if (origin.kind !== "event") continue;
+        // Positioned window claims belong to the window verifier. Unbound flags still veto their stable ID.
+        if (windowOnly && origin.inputOrdinal !== undefined) continue;
         if (origin.identityConflicts?.length) {
           ids.add(origin.stableId);
           continue;
@@ -690,7 +691,8 @@ export function EventLogWorkspace() {
         rememberSubmittedConflicts(fields, ordinal, record, origin);
         verified.add(item);
       }
-      rememberLinkConflicts(ids, fields, verified);
+      if (!windowOnly) rememberLinkConflicts(ids, fields, verified);
+      else if (ids.size || fields.size) rememberLinkConflicts(ids, fields);
     }
     for (const id of repeatedIds) claimants.add(id);
     const processIds = windowOnly ? new Map<number, number>() : observedProcessIds;

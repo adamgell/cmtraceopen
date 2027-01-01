@@ -1472,6 +1472,7 @@ describe("EventLogWorkspace status summary", () => {
       ["before lookup", 2, "occurrence"], ["matching before lookup", 2, "occurrence"],
       ["unbound machine before lookup", 2, "occurrence"], ["matching unbound machine", 2, "occurrence"],
       ["unbound machine after lookup", 2, "occurrence"],
+      ["unbound flag before lookup", 2, "occurrence"], ["matching unbound flag", 2, "occurrence"],
       ["edge before lookup", 2, "occurrence"], ["conflicting observations", 2, "activityId"],
       ["paged edge", 2, "occurrence"], ["matching paged edge", 2, "occurrence"],
       ["early page", 2, "occurrence"], ["matching early page", 2, "occurrence"],
@@ -1513,17 +1514,20 @@ describe("EventLogWorkspace status summary", () => {
       const early = suppressedPair || shortEdge || source === "early page" || source === "matching early page";
       const edgeOffset = suppressedPair ? 2 : early ? 0 : 1;
       const paged = early || source === "paged edge" || source === "matching paged edge";
-      const matching = source === "matching before lookup" || source === "matching paged edge" || source === "matching early page" ||
+      const unboundFlag = source === "unbound flag before lookup" || source === "matching unbound flag";
+      const matching = source === "matching unbound flag" ||
+        source === "matching before lookup" || source === "matching paged edge" || source === "matching early page" ||
         source === "matching short edge" || source === "matching cancelled page" || source === "matching process key" ||
         source === "matching late window" || source === "matching cancelled PID" || source === "matching unbound machine" || suppressedPair;
       const beforeLookup = source === "before lookup" || source === "edge before lookup" || (paged && !matching);
       const firstId = source === "other pair" ? 1 : source === "offscreen flag" ? 12
-        : beforeLookup || matching || processKey || unboundMachine ? 4 : 2;
+        : beforeLookup || matching || processKey || unboundMachine || unboundFlag ? 4 : 2;
       const outsidePreview = firstId === 4 && disputedId === 2;
       const linkedId = outsidePreview ? 1 : 2;
       const center = recordFor(firstId).timestampEpoch;
       const records = Array.from({ length: firstId === 12 || partial ? 13 : 12 }, (_, i) => ({
-        ...recordFor(i + 1), timestampEpoch: center + (i + 1 - firstId) * 100,
+        ...(unboundFlag && i === 10 ? { ...recordFor(2), id: 11, message: recordFor(11).message } : recordFor(i + 1)),
+        timestampEpoch: center + (i + 1 - firstId) * 100,
         ...(source === "window pid" && i === 0 ? { processId: null } : {}),
         ...(pidRetry && i === 1 ? { processId: null, activityId: "x" } : {}),
         ...(outsidePreview && !paged && source !== "edge before lookup" && i === 1 ? { activityId: "x" } : {}),
@@ -1538,6 +1542,7 @@ describe("EventLogWorkspace status summary", () => {
         if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
         return { ...item, origin: {
           ...item.origin, inputOrdinal, recordIdText: record.eventRecordIdText,
+          ...(unboundFlag && record.id === 11 ? { stableId: `${rid(2)}-1` } : {}),
           activityId: record.id <= 2 ? (source === "normalized" ? " X... " : "x") : `activity-${record.id}`,
           ...(source === "window pid" && record.id === 1 ? { processId: 0 } : {}),
           ...(pidRetry && record.id === 2 ? { processId: 42 } : {}),
@@ -1555,6 +1560,11 @@ describe("EventLogWorkspace status summary", () => {
         ? { ...item, origin: { ...item.origin, identityConflicts: ["activityId"] } } : item);
       const windowItems = items.map((item) => {
         if (item.origin.recordId !== disputedId) return item;
+        if (unboundFlag) {
+          if (item.origin.stableId !== rid(2)) return item;
+          const { inputOrdinal: _ordinal, ...origin } = item.origin;
+          return { ...item, origin: matching ? origin : { ...origin, identityConflicts: ["activityId"] } };
+        }
         if (unboundMachine) {
           const { inputOrdinal: _ordinal, ...origin } = item.origin;
           return { ...item, origin: matching ? origin : { ...origin, machine: "DESKTOP-02" } };
