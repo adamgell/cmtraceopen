@@ -135,6 +135,7 @@ export function EvtxInsightsRail({
   const railTab = useEvtxLayoutStore((s) => s.railTab);
   const setRailTab = useEvtxLayoutStore((s) => s.setRailTab);
   const railVisible = useEvtxLayoutStore((s) => s.panels.insights);
+  const correlationActive = useEvtxLayoutStore((s) => s.activeView === "correlation");
   const storeRecords = useEvtxStore((s) => s.records);
   const selectedRecordId = useEvtxStore((s) => s.selectedRecordId);
   const selectedRecord = useMemo(
@@ -161,6 +162,8 @@ export function EvtxInsightsRail({
   }, [isLoading, railTab, selectedRecordId, setRailTab]);
 
   const activeTab = railTab;
+  const chainsActive = railVisible && activeTab === "chains";
+  const lookup = chainsActive ? chains?.lookup : null;
   const data = chains?.data;
   const counts = data?.counts;
   const awaitingItems = data?.stage === "edgesOnly" || data?.stage === "scanning";
@@ -387,12 +390,22 @@ export function EvtxInsightsRail({
           activeEventId={activeEventId}
         />
       </div>
-      {railVisible && activeTab === "chains" && (
+      {lookup && (
+        <div style={{ color: railText.secondary, padding: "12px 12px 0", overflowWrap: "anywhere" }}>
+          <span role={correlationActive ? undefined : "status"}>Looking up timeline origins...</span>{" "}
+          {lookup.progress !== null && (
+            <span style={{ fontFamily: tokens.fontFamilyNumeric, fontVariantNumeric: "tabular-nums" }}>
+              {lookup.progress.checkedIds.toLocaleString()} of {lookup.progress.totalIds.toLocaleString()}
+            </span>
+          )}
+        </div>
+      )}
+      {chainsActive && (
         <div
           role="tabpanel"
           id={evtxRailPanelId("chains")}
           aria-labelledby={evtxRailTabId("chains")}
-          aria-busy={chains?.lookup ? true : undefined}
+          aria-busy={lookup ? true : undefined}
           tabIndex={0}
           style={{ flex: 1, minHeight: 0, overflowY: "auto", padding: "12px", overflowWrap: "anywhere" }}
         >

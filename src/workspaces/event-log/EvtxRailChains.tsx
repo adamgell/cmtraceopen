@@ -199,15 +199,8 @@ export function EvtxRailChains({ chains, selectedRecord, disputedOrdinals, canRe
       </>
     );
   }
-  if (chains?.lookup) {
-    const { progress } = chains.lookup;
-    return (
-      <div style={{ color: text.secondary }}>
-        {progress === null ? "Looking up timeline origins..."
-          : `Looking up ${progress.checkedIds.toLocaleString()} of ${progress.totalIds.toLocaleString()} timeline origins...`}
-      </div>
-    );
-  }
+  // The rail announces lookup progress outside its busy tabpanel.
+  if (chains?.lookup) return null;
   if (!chains || !displayed?.model) {
     return (
       <div role="status" style={{ color: text.secondary }}>

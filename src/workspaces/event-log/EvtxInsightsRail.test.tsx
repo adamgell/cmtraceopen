@@ -582,6 +582,7 @@ describe("EvtxInsightsRail", () => {
         const target = { ...recordFor(1), timestamp: "", timestampEpoch: null };
         const records = [recordFor(2), target];
         const { inputOrdinal, ...fields } = untimed.origin;
+        if (inputOrdinal === undefined) throw new Error("Expected the untimed fixture to have an input ordinal");
         const origin = mode === "missing position" ? fields : untimed.origin;
         const row = { origin, message: target.message, reason: "missingTimestamp" as const };
         const rows = mode === "duplicate"
@@ -594,7 +595,7 @@ describe("EvtxInsightsRail", () => {
         });
         const chains = railChainsFor({ ...data, inputRecords: records,
           origins: complete ? originLookup([placed], rows) : null,
-          currentDisputedOrdinals: new Set(mode === "disputed" ? [inputOrdinal!] : []),
+          currentDisputedOrdinals: new Set(mode === "disputed" ? [inputOrdinal] : []),
         }, true, { missing: false, filtered: false }, null);
         useEvtxStore.setState({ records, selectedRecordId: target.id });
         useEvtxLayoutStore.setState({ railTab: "chains" });
@@ -604,7 +605,7 @@ describe("EvtxInsightsRail", () => {
         if (mode === "verified") {
           expect(card()).toHaveAttribute("aria-current", "true");
           expect(card()).toHaveAccessibleName(/, contains the selected entry$/);
-          const disputedOrdinals = new Set([inputOrdinal!]);
+          const disputedOrdinals = new Set([inputOrdinal]);
           const rail = (input: readonly EvtxRecord[]) => (
             <EvtxInsightsRail summary={null} records={input} chains={chains} disputedOrdinals={disputedOrdinals} />
           );
@@ -888,6 +889,32 @@ describe("EvtxInsightsRail", () => {
       }
     });
 
+    function expectLookupProgress(panel: HTMLElement, view: "table" | "correlation", checkedIds: number) {
+      expect(panel).toHaveAttribute("aria-busy", "true");
+      const phrase = screen.getByText(/Looking up/i);
+      expect(phrase.textContent).toBe("Looking up timeline origins...");
+      const count = screen.getByText(/^\d+ of 2$/);
+      expect(count.textContent).toBe(`${checkedIds} of 2`);
+      for (const part of [phrase, count]) {
+        expect(part).toBeVisible();
+        expect(isInaccessible(part)).toBe(false);
+        expect(part.closest('[aria-busy="true"]')).toBeNull();
+      }
+      const live = '[aria-live]:not([aria-live="off"]), [role="status"], [role="alert"], [role="log"], output';
+      expect(count.closest(live)).toBeNull();
+      if (view === "correlation") {
+        expect(screen.queryByRole("status")).toBeNull();
+        expect(phrase.closest(live)).toBeNull();
+        return null;
+      }
+      const status = screen.getByRole("status");
+      expect(status).toBeVisible();
+      expect(status).toContainElement(phrase);
+      expect(status.textContent).toBe("Looking up timeline origins...");
+      expect(status.getAttribute("aria-live") ?? "polite").toBe("polite");
+      return status;
+    }
+
     function pairRail() {
       const records = [recordFor(2), recordFor(1)];
       useEvtxStore.setState({ records });
@@ -902,6 +929,7 @@ describe("EvtxInsightsRail", () => {
 
     it.each(["current", "stale"])("shows replacement lookup progress only for current inputs while retaining older detail (%s counts)", (mode) => {
       const { data } = pairRail();
+      useEvtxLayoutStore.setState({ activeView: "table" });
       const chains = railChainsFor({
         ...data, stage: "scanning", updating: true,
         counts: makeCounts({ ...positionedPair(), builtFor: "session:2", updating: mode === "stale" }),
@@ -913,31 +941,40 @@ describe("EvtxInsightsRail", () => {
       expect(within(panel).queryByRole("article")).toBeNull();
       expect(within(panel).queryByRole("button")).toBeNull();
       if (mode === "current") {
-        expect.soft(panel).toHaveAttribute("aria-busy", "true");
-        expect(panel).toHaveTextContent(/Looking up 1 of 2/i);
+        expectLookupProgress(panel, "table", 1);
       } else {
         expect(panel).not.toHaveAttribute("aria-busy", "true");
-        expect(panel).not.toHaveTextContent(/Looking up/i);
+        expect(screen.queryByText(/Looking up/i)).toBeNull();
+        expect(screen.queryByText(/^\d+ of 2$/)).toBeNull();
+        expect(screen.getByRole("status")).toHaveTextContent(/^Updating correlation\.\.\.$/);
       }
     });
 
-    it("reports origin lookup progress and clears the Chains panel's busy state when items arrive", () => {
+    it.each(["table", "correlation"] as const)("keeps lookup counts out of live regions and clears progress when items arrive (%s)", (view) => {
       const { data, rail } = pairRail();
-      const scanning = makeData({
-        items: [], edges: positionedPair().edges, hasItems: false, stage: "scanning", scan: { state: "idle" },
-        nextScan: { state: "running", stoppedBy: null, error: null,
-          progress: { checkedIds: 1, totalIds: 2, retainedItems: 0 } },
-      });
-      scanning.inputRecords = data.inputRecords;
-      const chains = railChainsFor(scanning, true, { missing: false, filtered: false }, null);
-      const { rerender } = render(<EvtxInsightsRail summary={null} records={data.inputRecords} chains={chains} />);
+      useEvtxLayoutStore.setState({ activeView: view });
+      const page = (checkedIds: number) => {
+        const scanning = makeData({
+          items: [], edges: positionedPair().edges, hasItems: false, stage: "scanning", scan: { state: "idle" },
+          nextScan: { state: "running", stoppedBy: null, error: null,
+            progress: { checkedIds, totalIds: 2, retainedItems: 0 } },
+        });
+        scanning.inputRecords = data.inputRecords;
+        const chains = railChainsFor(scanning, true, { missing: false, filtered: false }, null);
+        return <EvtxInsightsRail summary={null} records={data.inputRecords} chains={chains} />;
+      };
+      const { rerender } = render(page(1));
       const panel = screen.getByRole("tabpanel", { name: /^Chains/ });
-      expect.soft(panel).toHaveAttribute("aria-busy", "true");
-      expect.soft(panel).toHaveTextContent(/Looking up 1 of 2/i);
-      expect.soft(panel).not.toHaveTextContent(/Reading correlation edges/i);
+      const status = expectLookupProgress(panel, view, 1);
+      expect(screen.queryByText(/Reading correlation edges/i)).toBeNull();
       expect(within(panel).queryByRole("button", { name: "Retry" })).toBeNull();
+      rerender(page(2));
+      expect(expectLookupProgress(panel, view, 2)).toBe(status);
       rerender(rail(true));
       expect(panel).not.toHaveAttribute("aria-busy", "true");
+      expect(screen.queryByText(/Looking up/i)).toBeNull();
+      expect(screen.queryByText(/^\d+ of 2$/)).toBeNull();
+      expect(screen.queryByRole("status")).toBeNull();
       expect(within(panel).getByRole("article")).toBeVisible();
     });
 
