@@ -1,13 +1,39 @@
-import type { CorrelationChain } from "./evtx-correlation-chains";
+import { CORRELATION_CHAIN_RENDER_LIMIT, resolveOmittedChain, type ChainSelection, type CorrelationChain, type CorrelationChainModel } from "./evtx-correlation-chains";
+import { renderCapNotice } from "./evtx-correlation-copy";
 import { chainTitle } from "./evtx-correlation-view-model";
 import type { EvtxRecordScopeCounts } from "./evtx-filter";
 import { archiveRecordForEvidence, describeScopeCounts } from "./evtx-insights-data";
 import { evtxViewTabId, useEvtxLayoutStore } from "./evtx-layout-store";
 import { archivedIdentityMatches, buildOriginIndex } from "./evtx-origin-record";
-import { scopeForChain } from "./evtx-origin-scope";
+import { scopeForChain, withholdDisputedOrigins } from "./evtx-origin-scope";
 import { useEvtxStore } from "./evtx-store";
 import type { EvtxRecord } from "./types";
 import type { EvtxCorrelationData } from "./useEvtxCorrelation";
+
+/** Keep the ranked prefix intact. Table actions must receive the same model that owns the displayed row. */
+export function withSelectedChain(data: EvtxCorrelationData, target: ChainSelection): EvtxCorrelationData {
+  const { model, counts } = data;
+  // A retry can retain complete detail even before the first page settles or after lookup fails.
+  const retainedChoice = "chainId" in target && counts !== null && !counts.updating && counts.builtFor === data.builtFor &&
+    (data.stage === "pending" || data.stage === "scanning" || data.stage === "edgesOnly");
+  if (!model?.beyondCap || model.chains.length !== CORRELATION_CHAIN_RENDER_LIMIT ||
+      (!retainedChoice && (data.stage !== "ready" || data.error !== null)) || data.updating || !data.hasItems || data.builtFor === null ||
+      !model.edgeInputComplete || !data.edges.complete || data.edges.error !== null || data.scan.state !== "complete" ||
+      model.chains.some(row => "memberId" in target ? row.memberIds.includes(target.memberId) : row.id === target.chainId)) {
+    return data;
+  }
+  const extra = resolveOmittedChain(model, target, data.itemsById);
+  if (!extra || extra.rejectedEvidence || !extra.memberIds.length) return data;
+  return { ...data, model: { ...model, chains: [...model.chains, extra], omittedCount: model.omittedCount - 1 } };
+}
+
+export function chainListNotice(model: CorrelationChainModel): string | null {
+  if (model.chains.length <= CORRELATION_CHAIN_RENDER_LIMIT) {
+    return renderCapNotice({ ...model, shown: model.chains.length });
+  }
+  return model.omittedCount === 0 ? null
+    : `Showing the first ${CORRELATION_CHAIN_RENDER_LIMIT} rows and the selected row of ${model.totalCount.toLocaleString()}. ${model.omittedCount.toLocaleString()} omitted.`;
+}
 
 /** Build on demand so live-tail batches do not repeatedly index every loaded record. */
 export function loadedOriginIndex(inputs: readonly EvtxRecord[]) {
@@ -58,7 +84,15 @@ export function showChainInTable(
   if (data.updating || !data.hasItems || model === null || !model.chains.includes(chain)) return null;
   const submitted = uniqueOwner(data.inputRecords);
   const loaded = uniqueOwner(useEvtxStore.getState().records);
-  const chainScope = scopeForChain(chain, data.origins, loadedOriginIndex(data.inputRecords), {
+  let origins = data.origins;
+  if (origins && (data.currentDisputedOrdinals?.size || disputed?.size)) {
+    const ordinals = new Set(data.currentDisputedOrdinals);
+    for (const ordinal of disputed ?? []) ordinals.add(ordinal);
+    const checked = new Map(origins);
+    withholdDisputedOrigins(checked, data.inputRecords, ordinals, new Set<string>());
+    origins = checked;
+  }
+  const chainScope = scopeForChain(chain, origins, loadedOriginIndex(data.inputRecords), {
     edgeInputComplete: model.edgeInputComplete,
     archiveRecord: (id) => {
       const record = archiveChainRecord(data, id, disputed);

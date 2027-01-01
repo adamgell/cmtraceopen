@@ -305,6 +305,28 @@ describe("EvtxInsightsRail", () => {
       return { items, edges: fixtureEdges("exactPair") };
     }
 
+    it.each(["edgesOnly", "scanning", "stale", "partial", "ambiguous"] as const)(
+      "shows only verified positive link counts on the Chains tab before items arrive (%s)", (mode) => {
+        const edges = mode === "ambiguous" ? fixtureEdges("group3")
+          : [...fixtureEdges("pairAndGroupDisjoint"), ...fixtureEdges("secondaryPair", 10)];
+        const records = idsOf(edges).map(id => recordFor(numberOf(id)));
+        useEvtxStore.setState({ records });
+        const data = makeData({
+          items: [], edges, hasItems: false, stage: mode === "edgesOnly" ? "edgesOnly" : "scanning",
+          updating: mode === "stale", totalEdges: edges.length + Number(mode === "partial"),
+        });
+        data.inputRecords = records;
+        const chains = railChainsFor(data, !data.updating, { missing: false, filtered: false }, null);
+        render(<EvtxInsightsRail summary={SUMMARY} records={records} chains={chains} />);
+        if (mode === "edgesOnly" || mode === "scanning") {
+          expect(screen.getByRole("region", { name: "Operational diagnosis" })).toHaveTextContent("1 exact · 1 candidate · 1 ambiguous");
+          expect(tab("Chains 2")).toBeVisible();
+        } else {
+          expect(tab("Chains")).toBeVisible();
+        }
+      },
+    );
+
     it.each(["fresh", "stale", "edge error", "scan error"] as const)(
       "keeps verified Insights counts separate from a limited item scan (%s)", (mode) => {
         const pair = positionedPair();
@@ -445,7 +467,8 @@ describe("EvtxInsightsRail", () => {
           expect(card).not.toHaveAttribute("aria-current");
           expect(card).not.toHaveAccessibleName(/contains the selected entry/);
         }
-        fireEvent.click(within(card).getByRole("button", { name: "Show in table" }));
+        expect(within(card).getByRole("button", { name: "Open in correlation view: 101 · message 1" })).toBeVisible();
+        fireEvent.click(within(card).getByRole("button", { name: "Show in table: 101 · message 1" }));
         const scope = useEvtxStore.getState().recordScope;
         const verified = mode === "verified" || mode === "other twin";
         expect(scope?.kind).toBe("chain");
@@ -486,7 +509,7 @@ describe("EvtxInsightsRail", () => {
       useEvtxLayoutStore.setState({ activeView: "grouped", railTab: "chains" });
       render(<EvtxInsightsRail summary={null} records={inputRecords} chains={chains} />);
       const card = within(screen.getByRole("article"));
-      fireEvent.click(card.getByRole("button", { name: "Show in table" }));
+      fireEvent.click(card.getByRole("button", { name: "Show in table: agent.log · line 7 · message 7" }));
       const applied = useEvtxStore.getState().recordScope;
       if (kind === "entry") {
         expect(applied).toBeNull();
@@ -617,6 +640,42 @@ describe("EvtxInsightsRail", () => {
       expect(card.queryByText(/no timestamp/i)).toBeNull();
     });
 
+    it.each([
+      ["exact", false], ["candidate", false], ["exact", true], ["candidate", true],
+    ] as const)("requires both endpoint citations for %s keys and steps (complete: %s)", (strength, complete) => {
+      const edge = synthetic("pair", rid(1), rid(2), strength);
+      if (!complete) edge.evidence = edge.evidence.slice(0, 1);
+      const panel = show({ ...positionedPair(), edges: [edge] });
+      const card = panel.getByRole("article");
+      const reason = "Ordered steps are hidden because at least one pair lacks a verified observation citing both entries.";
+      if (complete) {
+        expect(within(card).getByTitle(edge.key.value)).toBeVisible();
+        expect(within(card).getAllByRole("listitem")).toHaveLength(2);
+        expect(within(card).queryByText(reason)).toBeNull();
+        return;
+      }
+      expect(within(card).queryByTitle(edge.key.value)).toBeNull();
+      expect(card).not.toHaveTextContent(/ActivityId|key-pair/);
+      expect.soft(within(card).queryByRole("list")).toBeNull();
+      expect(within(card).getByText(reason)).toBeVisible();
+    });
+
+    it("shows only supported keys on a complete pair with the full first value in its tooltip", () => {
+      const first = synthetic("aa-0123456789", rid(1), rid(2));
+      const second = synthetic("bb-0123456789", rid(1), rid(2));
+      second.evidence = second.evidence.map(row => ({ ...row, field: "relatedActivityId" as const }));
+      const unsupported = synthetic("00-0123456789", rid(1), rid(2));
+      const panel = show({
+        ...positionedPair(), edges: [{ ...unsupported, evidence: [] }, first, second],
+      });
+      const card = panel.getByRole("article");
+      expect(within(card).getAllByRole("listitem")).toHaveLength(2);
+      expect(within(card).getByTitle(first.key.value)).toHaveTextContent("key-aa…56789");
+      expect(card).toHaveTextContent(/key:? ActivityId key-aa…56789 and 1 more/i);
+      expect(within(card).queryByTitle(unsupported.key.value)).toBeNull();
+      expect(card).not.toHaveTextContent("key-00");
+    });
+
     it("withholds steps for ambiguous, blocked, unsupported and unpositioned rows", () => {
       const edges = [
         ...fixtureEdges("pairAndGroupDisjoint").map((edge) => edge.strength === "exact" ? { ...edge, evidence: [] } : edge),
@@ -630,10 +689,65 @@ describe("EvtxInsightsRail", () => {
       expect(cards).toHaveLength(4);
       expect(panel.getByText("Ambiguous")).toBeVisible();
       expect(panel.getByText("Coverage blocked")).toBeVisible();
+      expect(panel.getByRole("article", { name: /ambiguous/i })).toHaveTextContent(/No single link between two of them is established/i);
+      expect(panel.getByRole("article", { name: /coverage blocked/i })).toHaveTextContent(/coverage gap stops a link/i);
       expect(panel.getByText(/does not establish an exact link/)).toBeVisible();
       expect(panel.getByText("No loaded timeline position")).toBeVisible();
       for (const card of cards) expect(within(card).queryByRole("list")).toBeNull();
       expect(panel.queryByText(/no timestamp/i)).toBeNull();
+    });
+
+    it.each([
+      ["group3", "ambiguous", "Ambiguous", false],
+      ["gappedPair", "coverageBlocked", "Coverage blocked", false],
+      ["group3", "ambiguous", "Ambiguous", true],
+      ["gappedPair", "coverageBlocked", "Coverage blocked", true],
+    ] as const)("opens the %s explanation and highlights only the strongest matching card (%s, %s, same title: %s)", (fixture, strength, badge, sameTitle) => {
+      const group = fixtureEdges(fixture);
+      const [shared, only] = idsOf(group).map(numberOf);
+      if (shared === undefined || only === undefined) throw new Error("Expected two group members");
+      const edges = [...group, synthetic("overlap", rid(99), rid(shared))];
+      const records = idsOf(edges).map(id => recordFor(numberOf(id)));
+      const items = records.map((row, inputOrdinal) => {
+        const item = eventItem(row.id, row.timestampEpoch, row.id === (sameTitle ? shared : 99) ? "error" : "info");
+        if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
+        return { ...item, origin: { ...item.origin, inputOrdinal } };
+      });
+      const data = { ...makeData({ items, edges }), inputRecords: records };
+      const target = data.model?.chains.find(chain => chain.strength === strength);
+      if (!target?.title) throw new Error("Expected a titled group");
+      const chains = railChainsFor(data, true, { missing: false, filtered: false }, null);
+      useEvtxStore.setState({ records, selectedRecordId: shared });
+      useEvtxLayoutStore.setState({ railTab: "chains", activeView: "table" });
+      render(<button role="tab" id={evtxViewTabId("correlation")}>Correlation</button>);
+      render(<EvtxInsightsRail summary={null} records={records} chains={chains} />);
+      const panel = within(screen.getByRole("tabpanel", { name: /^Chains/ }));
+      const card = panel.getByRole("article", { name: `${badge}, ${target.title}` });
+      const exactTitle = sameTitle ? target.title : "199 · message 99";
+      const exact = panel.getByRole("article", { name: `${exactTitle}, contains the selected entry` });
+      expect(exact).toHaveAttribute("aria-current", "true");
+      expect(card).not.toHaveAttribute("aria-current");
+      act(() => useEvtxStore.setState({ selectedRecordId: only }));
+      expect.soft(card).toHaveAttribute("aria-current", "true");
+      expect.soft(card).toHaveAccessibleName(/contains the selected entry$/);
+      expect(exact).not.toHaveAttribute("aria-current");
+      expect(within(card).queryByRole("list")).toBeNull();
+      expect(within(card).queryByRole("button", { name: /^Show in table/ })).toBeNull();
+      expect(exact).toContainElement(panel.getByRole("button", { name: `Open in correlation view: ${exactTitle}` }));
+      const open = panel.getByRole("button", { name: `Open in correlation view: ${badge}, ${target.title}` });
+      expect(card).toContainElement(open);
+      const previous = useEvtxCorrelationStore.getState();
+      try {
+        act(() => previous.showUnplaced());
+        open.focus();
+        fireEvent.click(open);
+        expect(useEvtxCorrelationStore.getState()).toMatchObject({ selectedChainId: target.id, unplacedOpen: false });
+        expect(useEvtxLayoutStore.getState()).toMatchObject({ activeView: "correlation", railTab: "chains" });
+        expect(useEvtxStore.getState()).toMatchObject({ selectedRecordId: only, recordScope: null });
+        expect(tab("Correlation")).toHaveFocus();
+      } finally {
+        act(() => useEvtxCorrelationStore.setState(previous));
+      }
     });
 
     function pairRail() {
@@ -648,13 +762,47 @@ describe("EvtxInsightsRail", () => {
       return { data, rail };
     }
 
+    it.each(["build", "read", "stale"] as const)("offers Chains Retry only for a current failure (%s)", async (mode) => {
+      const { UNAVAILABLE_CORRELATION } = await import("./useEvtxCorrelation");
+      const { data } = pairRail();
+      const retry = vi.fn(() => document.activeElement);
+      const pending = { ...UNAVAILABLE_CORRELATION, stage: "pending" as const, retry };
+      const interrupted = { ...data, retry, edges: { ...data.edges, complete: false, error: "Edge read failed" } };
+      const rail = (state: typeof UNAVAILABLE_CORRELATION) => {
+        const chains = railChainsFor(state, state.builtFor !== null && !state.updating, { missing: false, filtered: false }, null);
+        return <EvtxInsightsRail summary={null} records={data.inputRecords} chains={chains} />;
+      };
+      const { rerender } = render(rail(mode === "build" ? { ...pending, error: "Build failed" }
+        : mode === "stale" ? { ...interrupted, stage: "pending", updating: true } : interrupted));
+      const panel = screen.getByRole("tabpanel", { name: /^Chains/ });
+      const action = { name: "Retry" };
+      if (mode === "stale") {
+        expect(within(panel).queryByRole("button", action)).toBeNull();
+        expect(retry).not.toHaveBeenCalled();
+        return;
+      }
+      const button = within(panel).getByRole("button", action);
+      button.focus();
+      expect(button).toHaveFocus();
+      fireEvent.click(button);
+      expect(retry).toHaveBeenCalledTimes(1);
+      expect(retry.mock.results[0]?.value).toBe(panel);
+      rerender(rail(pending));
+      expect(within(panel).queryByRole("button", action)).toBeNull();
+      expect(panel).toHaveFocus();
+      rerender(rail(data));
+      expect(within(panel).getByRole("article")).toBeVisible();
+      expect(within(panel).queryByRole("button", action)).toBeNull();
+      expect(panel).toHaveFocus();
+    });
+
     it.each(["Show in table", "Open in correlation view", "outside"])(
       "preserves focus when refreshing Chains with focus on %s", (owner) => {
         const { rail } = pairRail();
         render(<button type="button">Outside Chains</button>);
         const outside = screen.getByRole("button", { name: "Outside Chains" });
         const { rerender } = render(rail(true));
-        const action = screen.getByRole("button", { name: owner === "outside" ? "Show in table" : owner });
+        const action = screen.getByRole("button", { name: `${owner === "outside" ? "Show in table" : owner}: 101 · message 1` });
         action.focus();
         expect(action).toHaveFocus();
         if (owner === "outside") {
@@ -673,7 +821,7 @@ describe("EvtxInsightsRail", () => {
     it.each(["blur", "background"])("leaves focus alone when refreshing Chains after %s", (mode) => {
       const { rail } = pairRail();
       const { rerender } = render(rail(true));
-      const action = screen.getByRole("button", { name: "Show in table" });
+      const action = screen.getByRole("button", { name: "Show in table: 101 · message 1" });
       action.focus();
       expect(action).toHaveFocus();
       if (mode === "blur") action.blur();
