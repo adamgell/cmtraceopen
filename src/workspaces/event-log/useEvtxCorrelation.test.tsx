@@ -2460,6 +2460,30 @@ describe("items (the Correlation view and the Chains tab)", () => {
       expect(full.result.current.scope).toEqual(scope(4));
     });
 
+    it("updates text-only clipping on the displayed revision without rereading edges or origins", async () => {
+      const session = new FakeSession({ itemCount: 10, pairs: [[1, 2]], previewEdges: 0 });
+      const original = { ...scope(10), textLogCount: 0 };
+      const props = session.props({ needItems: true, initialPage: session.page(0, 1), scope: original });
+      const { result, rerender } = renderHook((p: UseEvtxCorrelationOptions) => useEvtxCorrelation(p), {
+        initialProps: props,
+      });
+      await waitFor(() => expect(result.current.stage).toBe("ready"));
+      const { model, builtFor } = result.current;
+      expect(result.current.scope).toEqual(original);
+      for (const expected of [
+        { ...original, textLogsTimeClipped: true as const }, original,
+        { ...original, archivedTextScoped: true as const }, original,
+      ]) {
+        rerender({ ...props, scope: expected });
+        await act(async () => undefined);
+        expect.soft(result.current.scope).toEqual(expected);
+        expect(result.current.builtFor).toBe(builtFor);
+        expect(result.current.model).toBe(model);
+        expect(session.edgeCalls).toHaveLength(1);
+        expect(session.originCalls).toHaveLength(1);
+      }
+    });
+
     it("retains the latest scope of the displayed model during a replacement scan", async () => {
       const first = new FakeSession({ itemCount: 2_500, pairs: [[5, 1_200]], revision: 1 });
       const props = first.props({ needItems: true, scope: scope(10) });

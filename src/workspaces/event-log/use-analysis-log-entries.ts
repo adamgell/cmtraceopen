@@ -34,6 +34,8 @@ export function useAnalysisLogEntries() {
 
   return {
     scopedLogEntries, analysisLogEntries, sourceScoped, untimedLogCount, logSourceOpenMode, logStoreLoading,
+    openLogsSourceClipped: filteredEntries.length < scopedLogEntries.length,
+    openLogsTimeClipped: analysisLogEntries.length < filteredEntries.length,
     filterSearch, quickFilter, timeRange, timeZoneMode, columnOrder,
   };
 }
