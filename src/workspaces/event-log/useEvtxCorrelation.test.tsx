@@ -2627,6 +2627,106 @@ describe("items (the Correlation view and the Chains tab)", () => {
       },
     );
 
+    it("withdraws a disputed pair from retained detail during a gap-source retry", async () => {
+      const session = new FakeSession({
+        itemCount: 4, pairs: [[2, 3]], gaps: [fanOut("item-0")], totalCoverageGaps: 2,
+      });
+      const records = session.items.map(({ origin, timestampMs }, inputOrdinal) => {
+        if (origin.kind !== "event") throw new Error("Expected an event fixture");
+        origin.inputOrdinal = inputOrdinal;
+        origin.activityId = inputOrdinal >= 2 ? requireFixture(session.edges[0]).key.value : null;
+        return { ...recordFor(origin.recordId), computer: "HOST", eventId: origin.eventId,
+          timestampEpoch: timestampMs, activityId: origin.activityId };
+      });
+      const recovery = gate();
+      let unavailable = true;
+      let waiting = false;
+      const props = session.props({
+        needItems: true, inputRecords: records, initialPage: session.page(0, 1),
+        deps: { ...session.deps(), queryGapSources: async (sessionId, revision, offset) => {
+          if (unavailable) throw new Error("Source page unavailable");
+          waiting = true;
+          await recovery.promise;
+          return { sessionId, revision, offset, totalSources: 2, sources: [{ source: "item-1" }] };
+        } },
+      });
+      const { result } = renderHook(() => useEvtxCorrelation(props));
+      await waitFor(() => expect(result.current.stage).toBe("ready"));
+      expect(result.current.gaps.sourceLoadFailed).toBe(true);
+      const shown = result.current.model;
+      unavailable = false;
+      act(() => result.current.retry());
+      await waitFor(() => expect(waiting).toBe(true));
+      expect(result.current.stage).toBe("scanning");
+      expect(result.current.model).toBe(shown);
+      expect(result.current.linkPartners.get("item-2")).toBe(1);
+      const peer = requireFixture(result.current.itemsById.get("item-3"));
+      if (peer.origin.kind !== "event") throw new Error("Expected an event fixture");
+      const changed = { ...peer, origin: { ...peer.origin, activityId: "different" } };
+      act(() => result.current.rememberLinkConflicts?.(new Set(), undefined, new Set([changed])));
+      expect(result.current.currentLinkDisputes?.fields.get(3)).toContain("activityId");
+      for (const view of [result.current.counts, result.current]) {
+        expect.soft(view?.model?.linkedPairs).toEqual([]);
+        expect.soft(view?.linkPartners.size).toBe(0);
+      }
+      expect(result.current.itemsById.get("item-3")).toBe(peer);
+      await act(async () => { recovery.open(); });
+      await waitFor(() => expect(result.current.stage).toBe("ready"));
+      expect(result.current.gaps.previewCut).toBe(false);
+      expect(result.current.model?.linkedPairs).toEqual([]);
+      expect(result.current.linkPartners.size).toBe(0);
+    });
+
+    it("retries a rejected origin lookup after gap sources recover", async () => {
+      const session = new FakeSession({
+        itemCount: 4, pairs: [[2, 3]], previewEdges: 0, gaps: [fanOut("item-0")], totalCoverageGaps: 2,
+      });
+      const inputRecords = session.items.map(({ origin, timestampMs }, inputOrdinal) => {
+        if (origin.kind !== "event") throw new Error("Expected an event fixture");
+        origin.inputOrdinal = inputOrdinal;
+        return { ...recordFor(origin.recordId), computer: "HOST", eventId: origin.eventId, timestampEpoch: timestampMs };
+      });
+      let unavailable = true;
+      let sourceCalls = 0;
+      const props = session.props({
+        needItems: true, inputRecords, initialPage: session.page(0, 1),
+        deps: { ...session.deps(), queryGapSources: async (sessionId, revision, offset) => {
+          sourceCalls += 1;
+          if (unavailable) throw new Error("Source page unavailable");
+          return { sessionId, revision, offset, totalSources: 2, sources: [{ source: "item-1" }] };
+        } },
+      });
+      const { result } = renderHook(() => useEvtxCorrelation(props));
+      await waitFor(() => expect(result.current.stage).toBe("ready"));
+      expect(result.current.gaps.sourceLoadFailed).toBe(true);
+      expect(result.current.scan.state).toBe("complete");
+
+      unavailable = false;
+      const correct = requireFixture(session.items[1]);
+      if (correct.origin.kind !== "event") throw new Error("Expected an event fixture");
+      session.items[1] = { ...correct, origin: { ...correct.origin, inputOrdinal: inputRecords.length } };
+      act(() => result.current.retry());
+      await waitFor(() => expect(result.current.error).toMatch(/does not match this session/));
+      expect(result.current.counts?.gaps.previewCut).toBe(false);
+      expect(result.current.itemsById.has("item-1")).toBe(false);
+      const recoveredCalls = sourceCalls;
+
+      session.items[1] = correct;
+      act(() => result.current.retry());
+      await waitFor(() => expect(result.current.stage).toBe("ready"));
+      expect(result.current.itemsById.get("item-1")).toEqual(correct);
+      expect(result.current.origins?.get("item-1")).toEqual({ kind: "disputed", claims: [correct.origin] });
+      expect(result.current.duplicateOriginIds?.has("item-1")).toBe(true);
+      expect(result.current.gaps.previewCut).toBe(false);
+      expect(result.current.scan.state).toBe("complete");
+      expect(result.current.error).toBeNull();
+      expect(session.edgeCalls).toHaveLength(1);
+      expect(sourceCalls).toBe(recoveredCalls);
+      expect(session.originCalls.map(({ originIds }) => [...originIds].sort())).toEqual([
+        ["item-2", "item-3"], ["item-0", "item-1"], ["item-0", "item-1"],
+      ]);
+    });
+
     it("retries failed gap sources while retaining the known pair", async () => {
       const session = new FakeSession({
         itemCount: 4, pairs: [[2, 3]], gaps: [fanOut("item-0")], totalCoverageGaps: 2,

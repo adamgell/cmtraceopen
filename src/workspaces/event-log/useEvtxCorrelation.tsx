@@ -583,6 +583,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
       cacheRef.current = { ...revisionRef.current, page: initialPage, disputedFields: new Map() };
     }
     const cache = cacheRef.current;
+    let retrySources = false;
     if (retryRef.current) {
       retryRef.current = false;
       if (cache.edges !== undefined && !cache.edges.complete) {
@@ -594,8 +595,8 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
         cache.detail = undefined;
       }
       const gaps = cache.counts?.gaps;
-      const retrySources = gaps && !gaps.global && (gaps.sourceLoadFailed || gaps.sourcePageRejected);
-      if (cache.detail?.scan.state === "incomplete" || retrySources) {
+      retrySources = Boolean(gaps && !gaps.global && (gaps.sourceLoadFailed || gaps.sourcePageRejected));
+      if (cache.detail?.scan.state === "incomplete") {
         cache.detail = undefined;
       }
     }
@@ -670,7 +671,8 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
 
     // A finished full model serves every consumer; a counts-only one serves a consumer that needs
     // no items. Neither is rebuilt for a toggle of `needItems`.
-    if (cache.detail !== undefined) {
+    // Gap sources can recover before their additional origin lookup finishes.
+    if (cache.detail !== undefined && !retrySources && cache.detail.gaps === cache.counts?.gaps) {
       const detail = cache.detail;
       setRun((previous) => ({
         ...previous,
