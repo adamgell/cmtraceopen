@@ -126,37 +126,55 @@ pub fn reduce_bundle(
         }
     }
 
+    use crate::intune::normalized::NormalizedSettingOutcome;
+
     let mut excluded_policy_failures = Vec::new();
     for report in &bundle.setting_reports {
-        if !record_can_be_read(&report.context) {
-            exclude_unreadable(&mut input_coverage, &report.context);
-            // An excluded report explicitly marked Failed can block a matching
-            // success. Its identity and context alone cannot establish an outcome.
-            let node = report
-                .setting_uri
-                .as_deref()
-                .or(report.setting_id.as_deref());
-            if report.outcome == crate::intune::normalized::NormalizedSettingOutcome::Failed
-                && node.is_some_and(super::sources::is_update_policy_node)
-            {
-                excluded_policy_failures.push(PolicyObservation {
-                    context: report.context.clone(),
-                    signal: PolicySignal::DeliveryFailed,
-                    setting_uri: report.setting_uri.clone(),
-                    setting_id: report.setting_id.clone(),
-                    policy_id: report.policy_id.clone(),
-                    value: None,
-                    error: None,
-                    event_id: None,
-                    source: None,
-                    named_data: Vec::new(),
-                });
+        if record_can_be_read(&report.context) {
+            let Some(observation) = classify_setting_report(report) else {
+                continue;
+            };
+            let disputed = report.outcome == NormalizedSettingOutcome::Applied
+                && observation.signal == PolicySignal::Informational;
+            policy_observations.push(observation);
+            if !disputed {
+                continue;
             }
+        } else {
+            exclude_unreadable(&mut input_coverage, &report.context);
+        }
+
+        // Excluded failures and disputed or unreadable Applied selectors can
+        // veto a matching success using only their identity and timestamp.
+        let Some(node) = report
+            .setting_uri
+            .as_deref()
+            .or(report.setting_id.as_deref())
+        else {
+            continue;
+        };
+        if !super::sources::is_update_policy_node(node) {
             continue;
         }
-        if let Some(observation) = classify_setting_report(report) {
-            policy_observations.push(observation);
-        }
+        let signal = match report.outcome {
+            NormalizedSettingOutcome::Failed => PolicySignal::DeliveryFailed,
+            NormalizedSettingOutcome::Applied if super::sources::is_source_selector(node) => {
+                PolicySignal::Informational
+            }
+            _ => continue,
+        };
+        excluded_policy_failures.push(PolicyObservation {
+            context: report.context.clone(),
+            signal,
+            setting_uri: report.setting_uri.clone(),
+            setting_id: report.setting_id.clone(),
+            policy_id: report.policy_id.clone(),
+            value: None,
+            error: None,
+            event_id: None,
+            source: None,
+            named_data: Vec::new(),
+        });
     }
     let mut invalid_registry_selectors = Vec::new();
     for fact in &bundle.registry_facts {
@@ -759,18 +777,16 @@ fn assess_effective_source(
         configured_evidence.push(observation.context.evidence_ref.clone());
     }
     // Only a strictly later dated choice resolves a dispute on this selector.
-    // Excluded failures can veto a choice without supplying a source or citation.
-    for observation in policy_observations.iter().chain(excluded_policy_failures) {
-        let unreadable_setting = observation.signal == PolicySignal::Applied
-            && observation.event_id.is_none()
-            && observation.source.is_none();
-        if !matches!(
+    let disputes = policy_observations.iter().filter(|observation| {
+        matches!(
             observation.signal,
             PolicySignal::Conflict | PolicySignal::DeliveryFailed
-        ) && !unreadable_setting
-        {
-            continue;
-        }
+        ) || (observation.signal == PolicySignal::Applied
+            && observation.event_id.is_none()
+            && observation.source.is_none())
+    });
+    // Private vetoes supply neither a source nor a citation.
+    for observation in disputes.chain(excluded_policy_failures) {
         let node = observation
             .setting_uri
             .as_deref()

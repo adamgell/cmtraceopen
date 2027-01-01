@@ -2472,6 +2472,80 @@ fn opposing_unsupported_value_markers_cannot_decide_an_applied_report() {
 }
 
 #[test]
+fn opposing_unsupported_markers_on_an_unreadable_retry_block_a_stale_selector() {
+    assert_disputed_selector_retry("unreadable");
+}
+
+#[test]
+fn opposing_unsupported_markers_on_a_readable_retry_block_a_stale_selector() {
+    assert_disputed_selector_retry("0");
+}
+
+fn assert_disputed_selector_retry(value: &str) {
+    use cmtraceopen_parser::intune::device::windows::updates::NAMED_UNSUPPORTED_VALUE;
+    use cmtraceopen_parser::intune::normalized::NormalizedSettingOutcome;
+
+    for markers in [["true", "false"], ["false", "true"]] {
+        let mut bundle = selector_retry_bundle();
+        let disputed = &mut bundle.setting_reports[0];
+        disputed.outcome = NormalizedSettingOutcome::Applied;
+        disputed.error = None;
+        disputed.value = Some(value.into());
+        disputed.context.evidence_ref.evidence_id = "disputed-retry".into();
+        let time = disputed.context.source_timestamp.as_mut().unwrap();
+        time.raw_text = "2026-07-31T02:00:00Z".into();
+        time.normalized_utc = Some(time.raw_text.clone());
+        disputed.named_data = markers
+            .into_iter()
+            .map(|value| IntuneNamedValue {
+                name: NAMED_UNSUPPORTED_VALUE.into(),
+                value: value.into(),
+            })
+            .collect();
+
+        assert_retry_selector(bundle.clone(), false);
+        for _ in 0..2 {
+            let snapshot = analyze_fixture(&bundle);
+            assert_eq!(
+                snapshot.policy_chain.state,
+                PolicyChainState::InsufficientEvidence,
+                "{markers:?}"
+            );
+            let retry = snapshot
+                .policy_chain
+                .observations
+                .iter()
+                .find(|o| o.context.evidence_ref.evidence_id == "disputed-retry")
+                .expect("the disputed report remains in policy history");
+            assert_eq!(retry.signal, PolicySignal::Informational);
+            assert_eq!(retry.source, None);
+            for suffix in ["applied", "unsupported-value"] {
+                assert!(!snapshot
+                    .findings
+                    .iter()
+                    .any(|f| f.finding_id == format!("{POLICY_FINDING_PREFIX}/{suffix}")));
+            }
+            bundle.setting_reports.reverse();
+        }
+
+        let mut restored = bundle.setting_reports[1].clone();
+        restored.context.evidence_ref.evidence_id = "restored-selector".into();
+        let time = restored.context.source_timestamp.as_mut().unwrap();
+        time.raw_text = "2026-07-31T02:10:00Z".into();
+        time.normalized_utc = Some(time.raw_text.clone());
+        bundle.setting_reports.push(restored);
+        assert_eq!(
+            cited_evidence(
+                &analyze_fixture(&bundle),
+                &format!("{POLICY_FINDING_PREFIX}/applied")
+            ),
+            ["restored-selector"]
+        );
+        assert_retry_selector(bundle, true);
+    }
+}
+
+#[test]
 fn opposing_unsupported_markers_on_a_later_failure_block_a_stale_selector() {
     use cmtraceopen_parser::intune::device::windows::updates::NAMED_UNSUPPORTED_VALUE;
 
@@ -2552,6 +2626,54 @@ fn opposing_unsupported_markers_on_a_later_conflict_block_a_stale_selector() {
         }
         assert_retry_selector(bundle, false);
     }
+}
+
+#[test]
+fn a_later_informational_selector_preserves_the_applied_choice() {
+    use cmtraceopen_parser::intune::normalized::NormalizedSettingOutcome;
+
+    let mut bundle = selector_retry_bundle();
+    let report = &mut bundle.setting_reports[0];
+    report.outcome = NormalizedSettingOutcome::Unknown;
+    report.error = None;
+    report.value = Some("1".into());
+    let time = report.context.source_timestamp.as_mut().unwrap();
+    time.raw_text = "2026-07-31T02:00:00Z".into();
+    time.normalized_utc = Some(time.raw_text.clone());
+    assert_eq!(
+        analyze_fixture(&bundle).policy_chain.state,
+        PolicyChainState::Applied
+    );
+    assert_retry_selector(bundle, true);
+}
+
+#[test]
+fn a_later_capped_applied_selector_can_only_veto_the_earlier_choice() {
+    use cmtraceopen_parser::intune::normalized::NormalizedSettingOutcome;
+
+    let mut bundle = selector_retry_bundle();
+    let report = &mut bundle.setting_reports[0];
+    report.outcome = NormalizedSettingOutcome::Applied;
+    report.error = None;
+    report.context.access_state = IntuneAccessState::Capped;
+    report.context.evidence_ref.evidence_id = "capped-selector".into();
+    let time = report.context.source_timestamp.as_mut().unwrap();
+    time.raw_text = "2026-07-31T02:00:00Z".into();
+    time.normalized_utc = Some(time.raw_text.clone());
+    let capped = report.context.evidence_ref.clone();
+    let snapshot = analyze_fixture(&bundle);
+    assert!(snapshot.input_coverage.unusable_evidence.contains(&capped));
+    assert!(!snapshot.policy_chain.evidence.contains(&capped));
+    assert!(!snapshot
+        .policy_chain
+        .effective_source
+        .configured_evidence
+        .contains(&capped));
+    assert_eq!(
+        snapshot.policy_chain.state,
+        PolicyChainState::InsufficientEvidence
+    );
+    assert_retry_selector(bundle, false);
 }
 
 #[test]

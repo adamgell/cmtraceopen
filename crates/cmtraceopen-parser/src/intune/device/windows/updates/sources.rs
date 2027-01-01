@@ -748,6 +748,8 @@ pub fn classify_setting_report(report: &NormalizedSettingReport) -> Option<Polic
     let unsupported = agreed_field(&report.named_data, NAMED_UNSUPPORTED_VALUE, |value| {
         Some(value.trim().to_ascii_lowercase())
     });
+    let disputed_application =
+        report.outcome == NormalizedSettingOutcome::Applied && unsupported.is_err();
     let signal = match unsupported {
         // Disputed markers cannot erase a typed failure or conflict.
         Err(())
@@ -780,10 +782,10 @@ pub fn classify_setting_report(report: &NormalizedSettingReport) -> Option<Polic
         value: report.value.clone(),
         error: report.error.clone(),
         event_id: None,
-        source: report
-            .value
-            .as_deref()
-            .and_then(|value| source_hint_from_value(node, value)),
+        source: match report.value.as_deref() {
+            Some(value) if !disputed_application => source_hint_from_value(node, value),
+            _ => None,
+        },
         named_data: report.named_data.clone(),
     })
 }
@@ -860,14 +862,17 @@ pub fn classify_registry_fact(fact: &UpdateRegistryFact) -> Option<PolicyObserva
     })
 }
 
+pub(super) fn is_source_selector(node: &str) -> bool {
+    let lowered = node.to_ascii_lowercase();
+    POLICY_DRIVEN_SOURCE_VALUES
+        .iter()
+        .any(|candidate| lowered.contains(&candidate.to_ascii_lowercase()))
+}
+
 /// Interpret a policy *value* as an update source, for the CSP nodes where the
 /// value is itself the source selector.
 fn source_hint_from_value(node: &str, value: &str) -> Option<UpdateSource> {
-    let lowered = node.to_ascii_lowercase();
-    if !POLICY_DRIVEN_SOURCE_VALUES
-        .iter()
-        .any(|candidate| lowered.contains(&candidate.to_ascii_lowercase()))
-    {
+    if !is_source_selector(node) {
         return None;
     }
     match value.trim() {
