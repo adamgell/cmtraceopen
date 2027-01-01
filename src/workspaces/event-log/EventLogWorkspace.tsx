@@ -39,7 +39,7 @@ import { EvtxViewBar } from "./EvtxViewBar";
 import { eventLogReportScope } from "./evtx-export";
 import { EvtxViewStrip } from "./EvtxViewStrip";
 import { EvtxGroupedView } from "./EvtxGroupedView";
-import { groupedLinkedRecords, loadGroupedPairs, type GroupedPair } from "./evtx-group-links";
+import { createEventAliasVeto, groupedLinkedRecords, loadGroupedPairs, type GroupedPair } from "./evtx-group-links";
 import { conflictingOriginIds, recordOrdinal, sessionKeyOf, type OrdinalOwner, type TimedLogPositions } from "./evtx-correlation-load";
 import type { LoadedCorrelationWindow } from "./evtx-correlation-window";
 import { submittedEventTime } from "./evtx-time";
@@ -47,7 +47,7 @@ import { findRecordById, isWindowsEvent } from "./evtx-insights-data";
 import { linkCountsByRecord } from "./evtx-origin-links";
 import { buildOriginIndex, soleRecordForOrigin } from "./evtx-origin-record";
 import { rememberSubmittedConflicts } from "./evtx-detail-context-model";
-import type { TimelineItem } from "./unified-timeline";
+import type { TimelineItem, UnplacedItem } from "./unified-timeline";
 import { withholdDisputedOrigins } from "./evtx-origin-scope";
 import { unplacedCardLine } from "./evtx-unplaced";
 import { EvtxCorrelationProvider, matchesCorrelationPage, useEvtxCorrelation } from "./useEvtxCorrelation";
@@ -257,17 +257,49 @@ function countWindowsEvents(rows: readonly EvtxRecord[], sourceMode: EvtxSourceM
   return sourceMode === "live" ? rows.length : rows.reduce((n, row) => n + Number(isWindowsEvent(row)), 0);
 }
 
+interface TimelinePositions {
+  ordinals: Map<number, number>;
+  events: Map<string, { position: number | null; at: number; source: string; machine: string | null; channel: string; record: string }>;
+}
+
 // Timeline readers can replay the same absolute position. Window positions are local to one read.
-function repeatedRecordOrdinals(items: readonly TimelineItem[], offset = 0, positions = new Map<number, number>()) {
-  const repeated = new Set<number>();
-  for (const [index, item] of items.entries()) {
-    const ordinal = recordOrdinal(item);
-    if (ordinal === undefined) continue;
-    const first = positions.get(ordinal);
-    if (first === undefined) positions.set(ordinal, offset + index);
-    else if (first !== offset + index) repeated.add(ordinal);
+function repeatedTimelineClaims(
+  items: readonly TimelineItem[], aliasFor: ReturnType<typeof createEventAliasVeto> | undefined,
+  offset: number | null, positions?: TimelinePositions, unplaced: readonly UnplacedItem[] = [],
+) {
+  const seen = (offset === null ? undefined : positions?.ordinals) ?? new Map<number, number>();
+  const ordinals = new Set<number>();
+  const originIds = new Set<string>();
+  const fields = new Map<number, readonly string[]>();
+  function repeated(key: number, position: number) {
+    const first = seen.get(key);
+    if (first === undefined) seen.set(key, position);
+    return first !== undefined && first !== position;
   }
-  return repeated;
+  function observe(item: TimelineItem | UnplacedItem, position: number) {
+    const ordinal = recordOrdinal(item);
+    if (ordinal !== undefined && repeated(ordinal, position)) ordinals.add(ordinal);
+    const { origin } = item;
+    const at = "timestampMs" in item ? item.timestampMs : null;
+    const alias = aliasFor?.(origin, at, ordinals, fields);
+    if (alias !== undefined && repeated(alias, position)) ordinals.add(alias);
+    if (positions && at !== null && origin.kind === "event") {
+      const { stableId, source, machine, channel } = origin;
+      const record = origin.recordIdText ?? String(origin.recordId);
+      const absolute = offset === null ? null : position;
+      const prior = positions.events.get(stableId);
+      if (!prior) positions.events.set(stableId, { position: absolute, at, source, machine, channel, record });
+      else if ((prior.position !== null && absolute !== null && prior.position !== absolute) ||
+          prior.at !== at || prior.source !== source || prior.machine !== machine ||
+          prior.channel !== channel || prior.record !== record) {
+        originIds.add(stableId);
+      } else if (absolute !== null) prior.position ??= absolute;
+    }
+  }
+  items.forEach((item, index) => observe(item, (offset ?? 0) + index));
+  // Unplaced positions never overlap placed offsets. Untimed rows may share stable IDs.
+  unplaced.forEach((item, index) => observe(item, -1 - index));
+  return { ordinals, originIds, fields };
 }
 
 function addPageClaims<T>(prior: ReadonlySet<T>, claims: ReadonlySet<T>): ReadonlySet<T> {
@@ -482,15 +514,18 @@ export function EventLogWorkspace() {
     if (!currentAnalysis) return null;
     const { status, page, snapshot } = currentAnalysis;
     if (!matchesCorrelationPage(status, page)) return null;
-    const timelinePositions = new Map<number, number>();
-    const firstPageDisputes = repeatedRecordOrdinals(page.items, page.offset, timelinePositions);
+    const timelinePositions: TimelinePositions = { ordinals: new Map(), events: new Map() };
+    const aliasFor = createEventAliasVeto(snapshot.records);
+    const { ordinals: firstPageDisputes, fields } = repeatedTimelineClaims(
+      page.items, aliasFor, page.offset, timelinePositions, page.unplacedPreview,
+    );
     const owners = new Map<number, OrdinalOwner>();
     const timedLogPositions: TimedLogPositions = new Map();
     const { observedProcessIds } = conflictingOriginIds(
       page.items, page.unplacedPreview, [], undefined, firstPageDisputes, owners, snapshot.records,
       timedLogPositions,
     );
-    return { firstPageDisputes, observedProcessIds, owners, timedLogPositions, timelinePositions };
+    return { firstPageDisputes, fields, observedProcessIds, owners, timedLogPositions, timelinePositions, aliasFor };
   }, [currentAnalysis]);
   const linkAnalysis = useMemo(() => {
     if (!currentAnalysis || !firstPageClaims) return null;
@@ -613,13 +648,17 @@ export function EventLogWorkspace() {
     processIds: ReadonlyMap<number, number>;
   }>();
   const { rememberLinkConflicts } = linkData;
+  useEffect(() => {
+    if (firstPageClaims?.fields.size) rememberLinkConflicts?.(new Set(), firstPageClaims.fields);
+  }, [firstPageClaims, rememberLinkConflicts]);
   const observeTimelinePage = useCallback((page: EventLogAnalysisTimelinePage | LoadedCorrelationWindow) => {
     if (!currentAnalysis) return;
     const { snapshot, status } = currentAnalysis;
     // Window rows can disprove placement. Their positive identity claims stay with the link verifier.
     const windowOnly = "windowItems" in page;
-    const claims = windowOnly ? repeatedRecordOrdinals(page.items)
-      : repeatedRecordOrdinals(page.items, page.offset, firstPageClaims?.timelinePositions);
+    const { ordinals: claims, originIds: repeatedIds, fields } = repeatedTimelineClaims(
+      page.items, firstPageClaims?.aliasFor, windowOnly ? null : page.offset, firstPageClaims?.timelinePositions,
+    );
     // A discarded wider prefix can place a centered record at a different instant.
     if (windowOnly && page.offCenterRecordOrdinals) {
       for (const ordinal of page.offCenterRecordOrdinals) {
@@ -632,9 +671,9 @@ export function EventLogWorkspace() {
       windowOnly ? new Map(firstPageClaims?.owners) : firstPageClaims?.owners, snapshot.records,
       windowOnly ? new Map(firstPageClaims?.timedLogPositions) : firstPageClaims?.timedLogPositions,
     );
+    if (windowOnly && fields.size) rememberLinkConflicts?.(new Set(), fields);
     if (!windowOnly && status.totalEdges > 0 && rememberLinkConflicts) {
       const ids = new Set<string>();
-      const fields = new Map<number, readonly string[]>();
       const verified = new Set<TimelineItem>();
       for (const item of page.items) {
         const { origin } = item;
@@ -653,6 +692,7 @@ export function EventLogWorkspace() {
       }
       rememberLinkConflicts(ids, fields, verified);
     }
+    for (const id of repeatedIds) claimants.add(id);
     const processIds = windowOnly ? new Map<number, number>() : observedProcessIds;
     if (!claims.size && !claimants.size && !processIds.size) return;
     setPageDisputes((prior) => {

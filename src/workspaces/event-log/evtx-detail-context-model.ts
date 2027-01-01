@@ -275,12 +275,22 @@ export function rememberPositionClaim(
   rememberSubmittedConflicts(conflicts, ordinal, claim, origin);
   const expected = cited?.get(origin.stableId);
   if (expected) rememberSubmittedConflicts(conflicts, ordinal, expected, origin);
-  if (origin.processId != null) claim.processId ??= origin.processId;
+  retainObservedFields(claim, origin);
+  seen.set(ordinal, claim);
+}
+
+/** Keep the first usable observation of each field absent from the supplied baseline. */
+export function retainObservedFields(claim: PositionClaim | undefined, origin: EventOrigin, baseline?: LinkClaim) {
+  if (baseline?.processId == null && origin.processId != null) {
+    (claim ??= { stableId: origin.stableId }).processId ??= origin.processId;
+  }
   for (const field of LINK_IDENTITY_FIELDS) {
     const raw = origin[field];
-    if (claim[field] == null && raw != null && identityValue(field, raw) !== null) claim[field] = raw;
+    if (baseline?.[field] == null && claim?.[field] == null && raw != null && identityValue(field, raw) !== null) {
+      (claim ??= { stableId: origin.stableId })[field] = raw;
+    }
   }
-  seen.set(ordinal, claim);
+  return claim;
 }
 
 /** A submitted disagreement vetoes only observations citing that field. */

@@ -1470,6 +1470,8 @@ describe("EventLogWorkspace status summary", () => {
       ["window machine", 1, "occurrence"],
       ["window pid", 1, "occurrence"], ["before lookup", 1, "occurrence"],
       ["before lookup", 2, "occurrence"], ["matching before lookup", 2, "occurrence"],
+      ["unbound machine before lookup", 2, "occurrence"], ["matching unbound machine", 2, "occurrence"],
+      ["unbound machine after lookup", 2, "occurrence"],
       ["edge before lookup", 2, "occurrence"], ["conflicting observations", 2, "activityId"],
       ["paged edge", 2, "occurrence"], ["matching paged edge", 2, "occurrence"],
       ["early page", 2, "occurrence"], ["matching early page", 2, "occurrence"],
@@ -1498,6 +1500,9 @@ describe("EventLogWorkspace status summary", () => {
       candidate.evidence[0].field = "relatedActivityId";
       const partial = source === "prefix flag";
       const lateWindow = source === "late window" || source === "matching late window";
+      const lookupFirst = source === "unbound machine after lookup";
+      const unboundMachine = lookupFirst || source === "unbound machine before lookup" || source === "matching unbound machine";
+      const deferWindow = lateWindow || lookupFirst;
       const suppressedPair = source === "suppressed pair";
       const pidRetry = source === "cancelled PID" || source === "matching cancelled PID";
       const cancelledPage = pidRetry || lateWindow || source === "cancelled page" || source === "matching cancelled page";
@@ -1510,10 +1515,10 @@ describe("EventLogWorkspace status summary", () => {
       const paged = early || source === "paged edge" || source === "matching paged edge";
       const matching = source === "matching before lookup" || source === "matching paged edge" || source === "matching early page" ||
         source === "matching short edge" || source === "matching cancelled page" || source === "matching process key" ||
-        source === "matching late window" || source === "matching cancelled PID" || suppressedPair;
+        source === "matching late window" || source === "matching cancelled PID" || source === "matching unbound machine" || suppressedPair;
       const beforeLookup = source === "before lookup" || source === "edge before lookup" || (paged && !matching);
       const firstId = source === "other pair" ? 1 : source === "offscreen flag" ? 12
-        : beforeLookup || matching || processKey ? 4 : 2;
+        : beforeLookup || matching || processKey || unboundMachine ? 4 : 2;
       const outsidePreview = firstId === 4 && disputedId === 2;
       const linkedId = outsidePreview ? 1 : 2;
       const center = recordFor(firstId).timestampEpoch;
@@ -1550,6 +1555,10 @@ describe("EventLogWorkspace status summary", () => {
         ? { ...item, origin: { ...item.origin, identityConflicts: ["activityId"] } } : item);
       const windowItems = items.map((item) => {
         if (item.origin.recordId !== disputedId) return item;
+        if (unboundMachine) {
+          const { inputOrdinal: _ordinal, ...origin } = item.origin;
+          return { ...item, origin: matching ? origin : { ...origin, machine: "DESKTOP-02" } };
+        }
         if (source === "window flag" || source === "offscreen flag" || partial) {
           return { ...item, origin: { ...item.origin, identityConflicts: ["activityId"] } };
         }
@@ -1613,19 +1622,20 @@ describe("EventLogWorkspace status summary", () => {
       loadFiles(records);
       const columns = defaultColumnConfig();
       const hidden = { ...columns, order: columns.order.filter((id) => id !== "links") };
-      useEvtxStore.setState({ selectedRecordId: firstId, columnConfig: lateWindow ? columns : hidden });
-      useEvtxLayoutStore.getState().setRailTab(lateWindow ? "insights" : "details");
+      useEvtxStore.setState({ selectedRecordId: firstId, columnConfig: deferWindow ? columns : hidden });
+      useEvtxLayoutStore.getState().setRailTab(deferWindow ? "insights" : "details");
       render(<EventLogWorkspace />);
       const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
       await advance(150); // Publish the analysis session.
-      if (lateWindow) {
-        await advance(550);
-        expect(table.edges.mock.calls.map(call => call[1])).toEqual([0, 1]);
+      if (deferWindow) {
+        await advance(lookupFirst ? 1_500 : 550);
+        if (lookupFirst) expect(table.origins).toHaveBeenCalledExactlyOnceWith(status.sessionId, 1, [rid(1), rid(2), rid(3)], 0, 0);
+        else expect(table.edges.mock.calls.map(call => call[1])).toEqual([0, 1]);
         expect(query).not.toHaveBeenCalled();
         act(() => useEvtxLayoutStore.getState().setRailTab("details"));
       }
       await advance(150); // Commit the window so Details can request linked origins.
-      if (lateWindow) act(() => useEvtxStore.setState({ columnConfig: hidden }));
+      if (deferWindow) act(() => useEvtxStore.setState({ columnConfig: hidden }));
       expect(query).toHaveBeenCalledExactlyOnceWith(status.sessionId, center - 5_000, center + 5_000, expect.any(Number));
       if (early) {
         await advance(550);
@@ -1646,7 +1656,8 @@ describe("EventLogWorkspace status summary", () => {
         expect(within(rows[0]).getByText("message 1")).toBeVisible();
         expect(table.origins).not.toHaveBeenCalled();
       } else if (firstId > 2) {
-        expect(table.origins).not.toHaveBeenCalled();
+        if (!lookupFirst) expect(table.origins).not.toHaveBeenCalled();
+        if (unboundMachine) expect(rows[1]).toHaveTextContent("message 2");
         expect(context.getByRole("listitem", { current: true })).toHaveTextContent(`message ${firstId}`);
         expect(context.queryByText("message 1") !== null).toBe(firstId === 4);
       } else if (source === "window flag" && disputedId === 2) {
@@ -2144,7 +2155,8 @@ describe("EventLogWorkspace status summary", () => {
       return within(screen.getByRole("tabpanel", { name: /^Chains\b/ }));
     }
 
-    it.each(["unchanged", "timestamp", "ActivityId", "grouped clean", "grouped flag"])("rechecks Grouped badges after a same-revision Details window reads one peer (%s)", async (change) => {
+    it.each(["unchanged", "timestamp", "ActivityId", "unbound ActivityId", "unbound wrong machine", "unbound clean",
+      "grouped clean", "grouped flag"])("rechecks Grouped badges after a same-revision Details window reads one peer (%s)", async (change) => {
       const paged = change === "grouped clean" || change === "grouped flag";
       const matching = change === "unchanged" || change === "grouped clean";
       const { DEFAULT_CORRELATION_WINDOW_DEPS } = await import("./evtx-correlation-window");
@@ -2182,6 +2194,12 @@ describe("EventLogWorkspace status summary", () => {
         omittedItems: 0, serializedBytes: 4_096,
         items: items.map((item, i) => {
           if (i !== 1 || paged || change === "unchanged") return item;
+          if (change.startsWith("unbound ")) {
+            const { inputOrdinal: _ordinal, ...origin } = item.origin;
+            if (change === "unbound wrong machine") return { ...item, origin: { ...origin, machine: "DESKTOP-02" } };
+            if (change === "unbound ActivityId") return { ...item, origin: { ...origin, activityId: "y" } };
+            return { ...item, origin };
+          }
           return change === "timestamp"
             ? { ...item, timestampMs: item.timestampMs + 1 }
             : { ...item, origin: { ...item.origin, activityId: "y" } };
@@ -2238,27 +2256,55 @@ describe("EventLogWorkspace status summary", () => {
         else expect(exact).toBeNull();
         expect(query).toHaveBeenCalled();
         expect(build).toHaveBeenCalledTimes(1);
-        expect(linked()).toEqual(matching ? all : all.slice(2));
+        expect(linked()).toEqual(matching || change === "unbound clean" ? all : all.slice(2));
       };
       check();
       await advance(1_500);
       check();
     });
 
-    it.each([false, true])("checks Details against replayed timeline positions (second position for B: %s)", async duplicate => {
+    it.each(["clean replay", "same ordinal", "missing first, inconsistent lookup", "missing first, matching lookup",
+      "missing second", "out of range second", "malformed alias", "canonical alias", "canonical alias without ordinal",
+      "valid C", "same offset unbound", "same offset unbound shifted", "same offset positioned shifted",
+      "same offset unbound wrong provider", "same offset unbound wrong PID", "same offset unbound missing PID",
+      "same offset unbound wrong eventId", "same offset unbound wrong ActivityId", "same offset unbound wrong machine",
+      "same offset unbound recovered time", "same offset sparse PID", "same offset sparse PID conflict",
+      "same offset sparse ActivityId", "same offset sparse ActivityId conflict"])("checks Details against replayed timeline positions (%s)", async mode => {
+      const sameOffset = mode.startsWith("same offset");
+      const duplicate = !sameOffset && mode !== "clean replay" && mode !== "valid C";
+      const recovered = mode === "same offset unbound recovered time";
+      const healthy = recovered || mode === "same offset unbound" || mode === "same offset unbound missing PID" ||
+        mode === "same offset sparse PID" || mode === "same offset sparse ActivityId";
+      const disputed = duplicate || (sameOffset && !healthy);
+      const missingFirst = mode === "missing first, inconsistent lookup" || mode === "missing first, matching lookup";
       const { DEFAULT_CORRELATION_WINDOW_DEPS } = await import("./evtx-correlation-window");
       const other = synthetic("other", rid(1), rid(4));
       other.evidence[0].field = "relatedActivityId";
       const edgesPreview = [...fixtureEdges("exactPair"), other];
-      const records = [1, 2, 3, 4].map(id => ({ ...recordFor(id), processId: 42,
+      const timed = [1, 2, 3, 4].map(id => ({ ...recordFor(id), processId: 42,
         activityId: id < 3 ? "x" : id === 4 ? other.key.value : null, relatedActivityId: id === 1 ? other.key.value : null }));
-      const items = records.map(({ id, timestampEpoch, eventRecordIdText, activityId, relatedActivityId, processId }, inputOrdinal) => {
+      const records = timed.map(row => {
+        if (row.id !== 2) return row;
+        if (mode.startsWith("same offset sparse PID")) return { ...row, processId: null };
+        if (mode.startsWith("same offset sparse ActivityId")) return { ...row, activityId: null };
+        return recovered ? { ...row, timestamp: new Date(row.timestampEpoch).toISOString(), timestampEpoch: null } : row;
+      });
+      const items = timed.map(({ id, timestampEpoch, eventRecordIdText, activityId, relatedActivityId, processId }, inputOrdinal) => {
         const item = eventItem(id, timestampEpoch);
         if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
         return { ...item, origin: { ...item.origin, inputOrdinal, recordIdText: eventRecordIdText, activityId, relatedActivityId, processId } };
       });
       const sessionId = "00000000-0000-4000-8000-000000000843";
-      const offset = duplicate ? 2 : 1;
+      const offset = mode === "clean replay" || sameOffset ? 1 : 2;
+      const b = items[1];
+      const { inputOrdinal: _ordinal, ...unboundOrigin } = b.origin;
+      const unbound = { ...b, origin: unboundOrigin };
+      const alias = { ...unboundOrigin, stableId: items[2].origin.stableId };
+      const secondB = mode === "missing second" ? unbound
+        : mode === "canonical alias without ordinal" ? { ...b, origin: alias }
+        : mode === "canonical alias" ? { ...b, origin: { ...alias, inputOrdinal: 2 } }
+        : mode === "malformed alias" ? { ...b, origin: { ...alias, inputOrdinal: 2, recordIdText: "2x" } }
+        : mode === "out of range second" ? { ...b, origin: { ...b.origin, inputOrdinal: records.length } } : b;
       const publish = (revision: number) => {
         const result = sessionResult(sessionId, revision);
         const status = { ...result.status, totalItems: 4, eventItems: 4, totalEdges: edgesPreview.length };
@@ -2266,16 +2312,31 @@ describe("EventLogWorkspace status summary", () => {
           coverageGapSources: { sources: [], totalSources: 0 } };
         vi.mocked(buildEventLogAnalysisSession).mockResolvedValueOnce({ ...result, status, initialPage: {
           ...page, offset: 0, nextOffset: revision === 1 ? offset : null, edgesPreview,
-          items: revision === 1 ? items.slice(0, offset) : items,
+          items: revision !== 1 ? items : missingFirst ? [items[0], unbound] : items.slice(0, offset),
         } });
         return page;
       };
       let page = publish(1);
-      // Both readers see the same absolute positions. Only [A,B] followed by [B,D] repeats B.
-      table.timeline.mockReset().mockResolvedValue({ ...page, offset, nextOffset: null, edgesPreview: [],
-        items: duplicate ? [items[1], items[3]] : items.slice(1) });
+      const continuation = { ...page, offset, nextOffset: null, edgesPreview: [],
+        items: duplicate ? [secondB, items[3]] : items.slice(offset) };
+      table.timeline.mockReset().mockResolvedValueOnce(continuation);
+      // Table reads the original B. Only Grouped sees the changed occurrence at offset one.
+      const replayB = mode === "same offset unbound shifted" ? { ...unbound, timestampMs: b.timestampMs + 1 }
+        : mode === "same offset positioned shifted" ? { ...b, timestampMs: b.timestampMs + 1 }
+        : mode === "same offset unbound wrong provider" ? { ...unbound, origin: { ...unboundOrigin, provider: "Other" } }
+        : mode === "same offset unbound wrong PID" ? { ...unbound, origin: { ...unboundOrigin, processId: 43 } }
+        : mode === "same offset unbound missing PID" ? { ...unbound, origin: { ...unboundOrigin, processId: null } }
+        : mode === "same offset unbound wrong eventId" ? { ...unbound, origin: { ...unboundOrigin, eventId: 999 } }
+        : mode === "same offset unbound wrong ActivityId" ? { ...unbound, origin: { ...unboundOrigin, activityId: "y" } }
+        : mode === "same offset unbound wrong machine" ? { ...unbound, origin: { ...unboundOrigin, machine: "DESKTOP-02" } }
+        : mode === "same offset sparse PID conflict" ? { ...unbound, origin: { ...unboundOrigin, processId: 43 } }
+        : mode === "same offset sparse ActivityId conflict" ? { ...unbound, origin: { ...unboundOrigin, activityId: "y" } }
+        : unbound;
+      table.timeline.mockResolvedValue(sameOffset ? { ...continuation, items: [replayB, items[2], items[3]] } : continuation);
       table.origins.mockReset().mockResolvedValue({ sessionId, revision: 1, offset: 0, occurrenceOffset: 0,
-        nextOffset: null, nextOccurrenceOffset: 0, items: [items[0], items[1], items[3]], notFoundIds: [], omittedBy: null, serializedBytes: 1_024 });
+        nextOffset: null, nextOccurrenceOffset: 0,
+        items: [items[0], mode === "missing first, matching lookup" ? unbound : items[1], items[3]],
+        notFoundIds: [], omittedBy: null, serializedBytes: 1_024 });
       const query = vi.spyOn(DEFAULT_CORRELATION_WINDOW_DEPS, "queryWindow").mockImplementation(async (_, startMs, endMs) => ({
         ...page, startMs, endMs, offset: 0, nextOffset: null, items, windowItems: 4, windowItemsBeforeCenter: 0, omittedItems: 0,
       }));
@@ -2301,7 +2362,7 @@ describe("EventLogWorkspace status summary", () => {
       fireEvent.click(grid.getByRole("button", { expanded: false }));
       const linked = grid.getAllByRole("row").filter(row => within(row).queryByText("Linked"))
         .map(row => within(row).getByTestId("evtx-grouped-item-message").textContent).sort();
-      expect(linked).toEqual(duplicate ? ["message 1", "message 4"] : ["message 1", "message 2", "message 4"]);
+      expect.soft(linked).toEqual(disputed ? ["message 1", "message 4"] : ["message 1", "message 2", "message 4"]);
       const check = async (linkedB: boolean) => {
         await advance(150);
         await advance(1_500);
@@ -2310,14 +2371,19 @@ describe("EventLogWorkspace status summary", () => {
         const rows = details.getAllByRole("listitem");
         expect(rows).toHaveLength(4);
         expect(rows[1]).toHaveTextContent("message 2");
+        expect(rows[3]).toHaveTextContent("message 4");
         const exact = { name: "Exact link to selected event" };
-        expect(within(rows[3]).getByRole("img", exact)).toBeVisible();
+        if (mode === "missing first, inconsistent lookup" && page.revision === 1) {
+          expect(within(rows[3]).queryByRole("img", exact)).toBeNull();
+        } else {
+          expect(within(rows[3]).getByRole("img", exact)).toBeVisible();
+        }
         if (linkedB) expect(within(rows[1]).getByRole("img", exact)).toBeVisible();
         else expect.soft(within(rows[1]).queryByRole("img", exact)).toBeNull();
       };
       fireEvent.click(grid.getByText("message 1"));
-      await check(!duplicate);
-      if (!duplicate) return;
+      await check(!disputed);
+      if (!duplicate && !sameOffset) return;
       page = publish(2);
       act(() => useEvtxStore.getState().setSelectedRecordId(null));
       act(() => useEvtxStore.setState({ records: records.map(row => row.id === 4 ? { ...row } : row) }));
