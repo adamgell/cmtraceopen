@@ -1342,7 +1342,9 @@ describe("EventLogWorkspace status summary", () => {
       if (continuation) {
         expect(query.mock.calls.map(([, start, end]) => (end - start) / 2)).toEqual([5_000, 30_000]);
         expect(continuation).toHaveBeenCalledWith(sessionId, 1, 3);
-        expect(screen.getByText(/Partial context. The read failed/)).toBeVisible();
+        const context = within(screen.getByRole("region", { name: "Context ±5 min" }));
+        expect(context.getByText("Read all entries within ±5 s. Wider read failed.")).toBeVisible();
+        expect(context.queryByText(/closer entries may be missing|the read failed/i)).toBeNull();
       }
       check(shift ? null : 2);
       probing = false;

@@ -63,17 +63,18 @@ function relativeTime(ms: number): string {
   return Math.abs(ms) < 1_000 ? `${sign}${ms} ms` : `${sign}${ms / 1_000} s`;
 }
 
-function readLimitNotice(window: LoadedCorrelationWindow): string | null {
+function readLimitNotice(window: LoadedCorrelationWindow) {
   const { halfWidthMs, windowItems, omittedItems, complete, stoppedBy } = window;
   if (stoppedBy === null || windowItems === null || omittedItems === null) return null;
   const width = halfWidthMs >= 60_000 ? `${halfWidthMs / 60_000} min` : `${halfWidthMs / 1_000} s`;
-  const retained = complete && omittedItems === 0;
+  const retained = complete && omittedItems === 0 && !window.hasUnreadGap;
   const reason = stoppedBy === "callLimit" ? "Request limit reached."
     : stoppedBy === "budget" ? "Data limit reached."
     : retained ? "Wider read failed." : "Read failed.";
-  if (retained) return `Read all entries within ±${width}. ${reason}`;
-  if (omittedItems === 0) return `Window ±${width}. ${reason}`;
-  return `${omittedItems} ${omittedItems === 1 ? "entry" : "entries"} unread within ±${width}. ${reason}`;
+  const text = retained ? `Read all entries within ±${width}. ${reason}`
+    : omittedItems === 0 ? `Window ±${width}. ${reason}`
+    : `${omittedItems} ${omittedItems === 1 ? "entry" : "entries"} unread within ±${width}. ${reason}`;
+  return { text, retained };
 }
 
 export function useWindowLinks(
@@ -189,8 +190,9 @@ export function EvtxDetailContext({
           </span>
         )}
       </div>
-      {notice && <div style={{ color: text.secondary }}>{notice}</div>}
-      {readLimit && <div style={{ color: text.secondary }}>{readLimit}</div>}
+      {/* A wider request can stop after every row in the retained interval was read. */}
+      {!readLimit?.retained && notice && <div style={{ color: text.secondary }}>{notice}</div>}
+      {readLimit && <div style={{ color: text.secondary }}>{readLimit.text}</div>}
       {context && context.rows.length > 0 && context.selected === null && (
         <div style={{ color: text.secondary }}>The selected record could not be identified in this window.</div>
       )}

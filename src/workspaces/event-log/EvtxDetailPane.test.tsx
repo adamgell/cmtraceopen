@@ -677,9 +677,7 @@ describe("EvtxDetailPane rail layout", () => {
       const context = within(screen.getByRole("region", { name: "Context ±5 min" }));
       expect(context.getAllByRole("listitem")).toHaveLength(1);
       expect(context.getByRole("listitem", { current: true })).toBeVisible();
-      expect(context.getByText(failed
-        ? "Partial context. The read failed and closer entries may be missing."
-        : "Partial context. Closer entries may be missing.")).toBeVisible();
+      expect(context.queryByText(/closer entries may be missing|the read failed|could not read context/i)).toBeNull();
       expect(context.getByText(failed
         ? "Read all entries within ±5 s. Wider read failed."
         : "Read all entries within ±2 min. Data limit reached.")).toBeVisible();
