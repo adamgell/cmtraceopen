@@ -13,10 +13,9 @@ import type { TimelineOrigin } from "./unified-timeline";
 
 type EventOrigin = Extract<TimelineOrigin, { kind: "event" }>;
 
-export function archivedIdentityMatches(origin: Extract<TimelineOrigin, { kind: "log" }>, record: EvtxRecord): boolean {
+function archivedIdentity(record: EvtxRecord) {
   const limit = EVENT_LOG_ANALYSIS_IDENTITY_BYTE_LIMIT;
   const file = boundUtf8WithDigest(record.sourceLabel, limit);
-  if (origin.file !== file || origin.source !== file) return false;
 
   const compact = (value: string | null, foldAscii = false) =>
     value === null ? null : boundUtf8WithDigest(value, limit, foldAscii);
@@ -25,17 +24,30 @@ export function archivedIdentityMatches(origin: Extract<TimelineOrigin, { kind: 
   const boundedComputer = boundUtf8WithDigest(record.computer, limit, true);
 
   // Rust derives provenance from the received record before compacting the log origin.
-  const nativeMatches = origin.bundle === compact(bundle)
-    && origin.component === compact(normalizedProvenance(record.provider))
-    && origin.machine === (machine === record.computer ? boundedComputer : compact(machine, true));
+  const native = {
+    file, bundle: compact(bundle), component: compact(normalizedProvenance(record.provider)),
+    machine: machine === record.computer ? boundedComputer : compact(machine, true),
+  };
   // Transport projection bounds the source and folds provider and computer digests first.
-  const projectedMatches = origin.bundle === (file === record.sourceLabel ? bundle : bundleOfSource(file))
-    && origin.component === normalizedProvenance(boundUtf8WithDigest(record.provider, limit, true))
-    && origin.machine === normalizedProvenance(boundedComputer);
+  const projected = {
+    file, bundle: file === record.sourceLabel ? bundle : bundleOfSource(file),
+    component: normalizedProvenance(boundUtf8WithDigest(record.provider, limit, true)),
+    machine: normalizedProvenance(boundedComputer),
+  };
+  if (native.bundle === projected.bundle && native.component === projected.component &&
+      native.machine === projected.machine) return native;
+  return isAnalysisRecordProjected(record) ? projected : native;
+}
 
-  // Measuring the complete record is only necessary when projection changes the verdict.
-  if (nativeMatches === projectedMatches) return nativeMatches;
-  return isAnalysisRecordProjected(record) ? projectedMatches : nativeMatches;
+export function archivePeerKey(record: EvtxRecord): string {
+  const { file, bundle, component, machine } = archivedIdentity(record);
+  return JSON.stringify([record.timestampEpoch, record.eventRecordId, file, bundle, component, machine]);
+}
+
+export function archivedIdentityMatches(origin: Extract<TimelineOrigin, { kind: "log" }>, record: EvtxRecord): boolean {
+  const { file, bundle, component, machine } = archivedIdentity(record);
+  return origin.file === file && origin.source === file && origin.bundle === bundle &&
+    origin.component === component && origin.machine === machine;
 }
 
 export type OriginResolution =

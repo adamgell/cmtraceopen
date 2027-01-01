@@ -461,6 +461,25 @@ describe("active dock chain", () => {
     return { inputs, log, edges, event, read };
   }
 
+  it.each([false, true])("checks an offscreen archive member with one lookup claim (unclaimed twin: %s)", twin => {
+    const { inputs, log, edges, event, read } = archivePeerFixture();
+    const original = inputs[1];
+    if (!original) throw new Error("Expected an archive fixture");
+    const peer = { ...log("record"), timestampMs: event.timestampMs + 75_001 };
+    const archive = { ...original, timestampEpoch: peer.timestampMs };
+    inputs[1] = archive;
+    if (twin) inputs.push({ ...archive, id: 3 });
+    const binding = read(0);
+    if (!binding) throw new Error("Expected a bound event window");
+    const data = links(peer, edges, inputs);
+    expect(binding.selected).toBe(event);
+    expect(binding.window.items).toEqual([event]);
+    expect(peer.timestampMs).toBe(binding.window.endMs + 1);
+    expect(data.model?.chains[0]?.strength).toBe("exact");
+    expect.soft(binding.verifiedMember(peer)).toBe(!twin);
+    expect(activeDockChain(binding, data)).toBe(twin ? null : data.model?.chains[0]);
+  });
+
   it.each(["identical", "different provider"])("checks an archived peer when another submission has no claim (%s)", mode => {
     const { inputs, log, edges, event, read } = archivePeerFixture();
     const original = inputs[1];
@@ -474,14 +493,14 @@ describe("active dock chain", () => {
     expect(data.model?.chains[0]?.strength).toBe("exact");
     const plot = buildDockPlot(binding, data);
     if (mode === "different provider") {
-      expect(bind(peer, inputs)?.selected).toBe(peer);
+      expect(binding.verifyArchive(peer)).toBe(peer);
       expect(activeDockChain(binding, data)).toBe(data.model?.chains[0]);
       expect(plot?.connectors).toHaveLength(1);
       return;
     }
-    expect(bind(peer, inputs)?.selected).toBeNull();
+    expect(binding.verifyArchive(peer)).toBeNull();
     expect.soft(activeDockChain(binding, data)).toBeNull();
-    expect.soft(plot?.members.map(marker => marker.id)).toEqual([rid(1)]);
+    expect.soft(plot?.members.map(marker => marker.item)).toEqual([event]);
     expect.soft(plot?.connectors).toEqual([]);
   });
 
@@ -529,6 +548,177 @@ describe("active dock chain", () => {
     const data = links(log("record"), edges, inputs);
     expect(binding?.selected).toBe(archive);
     expect(activeDockChain(binding, data)).toBe(mode === "different ID" ? data.model?.chains[0] : null);
+  });
+
+  it.each([false, true])("plots distinct archive occurrences without linking their shared ID (remembered: %s)", (remembered) => {
+    const { inputs, log, edges } = archiveFixture();
+    const archive = log("record");
+    const original = inputs[1];
+    if (!original || archive.origin.kind !== "log") throw new Error("Expected an archive fixture");
+    inputs.push({ ...original, id: 3, provider: "Q", message: "neighbor" });
+    const peer: TimelineItem = {
+      ...archive, message: "neighbor", logInput: { kind: "record", ordinal: 2 },
+      origin: { ...archive.origin, component: "Q" },
+    };
+    const id = timelineOriginId(archive.origin);
+    expect(timelineOriginId(peer.origin)).toBe(id);
+    const binding = bind(archive, inputs, true, [positioned(1), peer]);
+    const data = links(archive, edges, inputs);
+    if (remembered) data.duplicateOriginIds = new Set([id]);
+    expect(binding?.selected).toBe(archive);
+    expect(binding?.nearbyCandidates()).toContain(peer);
+    expect(binding?.uniqueSelectedId()).toBeNull();
+    expect(activeDockChain(binding, data)).toBeNull();
+    const plot = buildDockPlot(binding, data);
+    expect(plot?.members.map(marker => marker.message)).toEqual([archive.message]);
+    expect(plot?.nearby).toContainEqual(expect.objectContaining({ message: peer.message, linkLabel: "Nearby" }));
+    expect(new Set(plot?.lanes.flatMap(lane => lane.markers.map(marker => marker.id))).size).toBe(3);
+    expect(plot?.connectors).toEqual([]);
+  });
+
+  it.each([false, true])("keeps only verified nearby archive components when twins are unresolved (independent peers: %s)", peers => {
+    const { inputs: fixture, log } = archiveFixture();
+    const original = fixture[1];
+    const first = log("record");
+    if (!original || first.origin.kind !== "log") throw new Error("Expected an archive fixture");
+    // Both copies claim position 1. Neither accounts for the equivalent submission at position 0.
+    const second = log("record");
+    const inputs = [{ ...original, id: 3 }, original];
+    const other: TimelineItem = {
+      ...first, message: "wrong component", logInput: { kind: "record", ordinal: 2 },
+      origin: { ...first.origin, component: "Other" },
+    };
+    const later: TimelineItem = {
+      ...first, timestampMs: centerMs + 1_000, logInput: { kind: "record", ordinal: 3 },
+      origin: { ...first.origin, component: "AppEnforce" },
+    };
+    if (peers) inputs.push(
+      { ...original, id: 4, provider: "Other", message: other.message },
+      { ...original, id: 5, provider: "AppEnforce", timestampEpoch: later.timestampMs },
+    );
+    const binding = peers ? bind(later, inputs, true, [first, second, other]) : bind(second, inputs, true, [first]);
+    const scope = { visibleCount: 0, loadedCount: 0, visibleTextCount: inputs.length, textLogCount: 0 };
+    const data = { ...makeData({ items: [], edges: [], scope }), inputRecords: inputs };
+    expect(binding?.selected).toBeNull();
+    expect(binding?.verifyArchive(first)).toBeNull();
+    expect(binding?.verifyArchive(second)).toBeNull();
+    expect(activeDockChain(binding, data)).toBeNull();
+    const plot = buildDockPlot(binding, data);
+    if (!peers) {
+      expect(plot).toBeNull();
+      return;
+    }
+    expect(binding?.verifyArchive(other)).toBe(other);
+    expect(binding?.verifyArchive(later)).toBe(later);
+    expect(plot?.nearby).toMatchObject([
+      { item: other, timestampMs: centerMs, linkLabel: "Nearby" },
+      { item: later, timestampMs: later.timestampMs, linkLabel: "Nearby" },
+    ]);
+    expect(new Set(plot?.nearby.map(marker => marker.id)).size).toBe(2);
+    expect(plot?.members).toEqual([]);
+    expect(plot?.connectors).toEqual([]);
+  });
+
+  it.each(["lines", "files", "providers"])("bounds archive input reads while plotting peers of an unresolved selection (distinct %s)", mode => {
+    const { inputs, log } = archiveFixture();
+    const original = inputs[1];
+    if (!original) throw new Error("Expected an archive fixture");
+    const rows = [{ ...original, id: 1 }, original];
+    const peers = Array.from({ length: 32 }, (_, i): TimelineItem => {
+      const line = mode === "lines" ? i + 3 : 3;
+      const ordinal = rows.length;
+      const item = log("record", line);
+      if (item.origin.kind !== "log") throw new Error("Expected an archive origin");
+      const file = mode === "files" ? `Agent-${i}.log` : item.origin.file;
+      const provider = mode === "providers" ? `Component-${i}` : original.provider;
+      rows.push({ ...original, id: i + 3, eventRecordId: line, eventRecordIdText: String(line),
+        sourceLabel: file, channel: file, provider });
+      return { ...item, logInput: { kind: "record", ordinal },
+        origin: { ...item.origin, file, source: file, component: provider } };
+    });
+    let reads = 0;
+    const inputRecords = new Proxy(rows, {
+      get(target, key, receiver) {
+        if (typeof key === "string" && /^\d+$/.test(key)) reads++;
+        return Reflect.get(target, key, receiver);
+      },
+    });
+    // Both centered claims name position 1, leaving its equivalent at position 0 unaccounted for.
+    const binding = bind(log("record"), inputRecords, true, [log("record"), ...peers]);
+    expect(binding?.selected).toBeNull();
+    const scope = { visibleCount: 0, loadedCount: 0, visibleTextCount: rows.length, textLogCount: 0 };
+    const data = { ...makeData({ items: [], edges: [], scope }), inputRecords };
+    reads = 0;
+    const plot = buildDockPlot(binding, data);
+    expect(plot?.members).toEqual([]);
+    expect(plot?.connectors).toEqual([]);
+    if (mode === "files") {
+      if (!plot) throw new Error("Expected archive peers");
+      const shown = plot.nearby.map(marker => marker.item);
+      expect(shown.length).toBeGreaterThan(0);
+      expect(new Set(shown).size).toBe(shown.length);
+      expect(peers).toEqual(expect.arrayContaining(shown));
+      expect(shown.length + plot.omittedNearby).toBe(peers.length);
+    } else {
+      expect(plot?.nearby).toHaveLength(peers.length);
+      expect(new Set(plot?.nearby.map(marker => marker.item))).toEqual(new Set(peers));
+    }
+    expect(reads).toBeLessThanOrEqual(8 * rows.length);
+  });
+
+  it("bounds archive input reads while verifying every identical submitted copy", () => {
+    const { inputs, log } = archiveFixture();
+    const original = inputs[1];
+    if (!original) throw new Error("Expected an archive fixture");
+    const rows = Array.from({ length: 32 }, (_, i) => ({ ...original, id: i + 1 }));
+    const claims = rows.map((_, ordinal): TimelineItem => ({
+      ...log("record"), logInput: { kind: "record", ordinal },
+    }));
+    const [first, ...peers] = claims;
+    if (!first) throw new Error("Expected archive claims");
+    let reads = 0;
+    const inputRecords = new Proxy(rows, {
+      get(target, key, receiver) {
+        if (typeof key === "string" && /^\d+$/.test(key)) reads++;
+        return Reflect.get(target, key, receiver);
+      },
+    });
+    const binding = bind(first, inputRecords, true, peers);
+    if (!binding) throw new Error("Expected a bound archive window");
+    expect(binding.selected).toBe(claims[1]);
+    reads = 0;
+    for (const claim of claims) expect(binding.verifyArchive(claim)).toBe(claim);
+    expect.soft(reads).toBeLessThanOrEqual(8 * rows.length);
+
+    // Keep the same number of claims, but duplicate position 0 and omit the last position.
+    const incomplete = bind(first, rows, true, [...peers.slice(0, -1), { ...first }]);
+    expect(incomplete?.selected).toBeNull();
+    expect(incomplete?.verifyArchive(first)).toBeNull();
+  });
+
+  it.each([1, 2])("centers identical archive lines by verified submitted position %i without linking", ordinal => {
+    const { inputs, log, edges } = archiveFixture();
+    const original = inputs[1];
+    if (!original) throw new Error("Expected an archive fixture");
+    inputs.push({ ...original, id: 3 });
+    const first = log("record");
+    const second: TimelineItem = { ...first, logInput: { kind: "record", ordinal: 2 } };
+    expect(bind(first, inputs)?.selected).toBeNull();
+    const window = bind(first, inputs, true, [positioned(1), second])?.window;
+    if (!window) throw new Error("Expected a bound archive window");
+    const binding = bindWindowSelection(window, window.sessionKey, inputs, inputs, inputs[ordinal] ?? null, () => true);
+    const data = links(first, edges, inputs);
+    const focus = ordinal === 1 ? first : second;
+    const other = ordinal === 1 ? second : first;
+    expect(binding?.selected).toBe(focus);
+    expect(binding?.uniqueSelectedId()).toBeNull();
+    expect(activeDockChain(binding, data)).toBeNull();
+    const plot = buildDockPlot(binding, data);
+    expect(plot?.members[0]?.item).toBe(focus);
+    const peer = plot?.nearby.find(marker => marker.item === other);
+    expect(peer?.linkLabel).toBe("Nearby");
+    expect(peer?.id).not.toBe(plot?.members[0]?.id);
+    expect(plot?.connectors).toEqual([]);
   });
 
   it("distinguishes a timed archive from the same standalone line at the same ordinal", () => {

@@ -118,6 +118,17 @@ describe("EventLogWorkspace three-column shell", () => {
     expect(screen.getByRole("button", { name: "Correlation dock" })).toHaveAttribute("aria-pressed", "false");
   });
 
+  it("marks the dock busy while the selected event's analysis is pending", async () => {
+    useEvtxStore.setState({ selectedRecordId: RECORD.id });
+    useEvtxLayoutStore.getState().setPanel("dock", true);
+    render(<EventLogWorkspace />);
+    const dock = await screen.findByRole("region", { name: "Correlation dock" }, { timeout: 3_000 });
+    expect.soft(dock).toHaveAttribute("aria-busy", "true");
+    expect.soft(within(dock).getByRole("status")).toHaveTextContent(/preparing|building|waiting for|loading|updating/i);
+    expect(dock).not.toHaveTextContent(/No current analysis|Reading the correlation window/);
+    expect(within(dock).queryByRole("button", { name: "Retry window" })).toBeNull();
+  });
+
   it("opens the correlation dock, changes its window, collapses, expands and closes it", async () => {
     render(<EventLogWorkspace />);
     const toggle = screen.getByRole("button", { name: "Correlation dock" });

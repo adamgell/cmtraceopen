@@ -72,26 +72,37 @@ export function buildDockPlot(
   data: EvtxCorrelationData,
   conflicts?: ReadonlySet<string>,
 ): ChainPlot | null {
-  if (!binding?.selected) return null;
+  if (!binding || (!binding.selected && !binding.archiveSelection)) return null;
   const { selected, window } = binding;
-  const selectedId = timelineOriginId(selected.origin);
   const current = data.builtFor === binding.sessionKey && data.inputRecords === binding.inputRecords;
-  const seen = new Set<string>();
-  const duplicates = new Set<string>();
-  for (const { origin } of window.items) {
-    const id = timelineOriginId(origin);
-    if (seen.has(id)) duplicates.add(id);
-    seen.add(id);
+  const occurrenceIds = new Map<TimelineItem, string>();
+  const displayId = (item: TimelineItem) => {
+    if (!currentClaim(item, null, data)) return null;
+    const id = timelineOriginId(item.origin);
+    if (!binding.duplicateOriginIds.has(id) && !(current && data.duplicateOriginIds?.has(id))) return id;
+    // A verified log position can identify a marker without authorizing a chain link.
+    if (item.origin.kind !== "log" || !item.logInput) return null;
+    const key = `dock:${item.logInput.kind}:${item.logInput.ordinal}:${id}`;
+    occurrenceIds.set(item, key);
+    return key;
+  };
+  const itemsById = new Map<string, TimelineItem>();
+  let selectedId: string | null = null;
+  if (selected) {
+    selectedId = displayId(selected);
+    if (selectedId === null) return null;
+    itemsById.set(selectedId, selected);
   }
-  if (duplicates.has(selectedId) || !currentClaim(selected, current ? selectedId : null, data)) return null;
 
   const chain = activeDockChain(binding, data, conflicts);
   const members = new Set(chain?.memberIds);
-  const itemsById = new Map<string, TimelineItem>([[selectedId, selected]]);
   const nearby: TimelineItem[] = [];
   for (const item of binding.nearbyCandidates()) {
-    const id = timelineOriginId(item.origin);
-    if (duplicates.has(id) || !currentClaim(item, current ? id : null, data)) continue;
+    if (!selected && (item.logInput?.kind !== "record" ||
+        binding.inputRecords[item.logInput.ordinal]?.timestampEpoch !== item.timestampMs ||
+        !binding.verifyArchive(item))) continue;
+    const id = displayId(item);
+    if (id === null) continue;
     if (members.has(id)) {
       if (matchesMember(item, id, data)) itemsById.set(id, item);
     } else {
@@ -99,9 +110,10 @@ export function buildDockPlot(
     }
   }
 
+  if (!selected && nearby.length === 0) return null;
   return buildChainPlot({
     chain, itemsById, nearby, gaps: data.gaps,
-    focus: { id: selectedId, maxLanes: 5 },
+    focus: { id: selectedId, maxLanes: 5, occurrenceIds },
     window: { startMs: window.startMs, endMs: window.endMs },
     edgeInputComplete: chain !== null && data.model?.edgeInputComplete === true && data.edges.complete,
     narrowed: !current || !window.complete || scopeDisclosure(data.scope) !== null,
