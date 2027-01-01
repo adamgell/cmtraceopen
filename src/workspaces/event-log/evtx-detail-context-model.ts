@@ -9,7 +9,7 @@ import type { CorrelationEvidenceRow } from "./evtx-correlation-chains";
 import { normalizedProvenance } from "./evtx-origin-text";
 import { instant, submittedEventTime } from "./evtx-time";
 import { archiveRecordForEvidence } from "./evtx-insights-data";
-import { archivedIdentityMatches, buildOriginIndex, soleRecordForOrigin } from "./evtx-origin-record";
+import { archivedIdentityMatches, archivePeerKey, buildOriginIndex, soleRecordForOrigin } from "./evtx-origin-record";
 import type { EvtxRecord } from "./types";
 import { timelineOriginId, type TimelineItem } from "./unified-timeline";
 import { gapsClearCompleteness } from "./evtx-correlation-gaps";
@@ -546,23 +546,59 @@ export function rankDetailContext(
   return { rows, nearestProven: coversNearest(window, rows) };
 }
 
-function verifiedArchiveItem(
+function unresolvedArchivePositions(
+  submitted: readonly EvtxRecord[],
+  window: LoadedCorrelationWindow,
+  isLoaded: (record: EvtxRecord) => boolean,
+  disputedOrdinals?: ReadonlySet<number>,
+) {
+  const claims = new Map<number, TimelineItem | null>();
+  for (const item of window.items) {
+    const position = recordOrdinal(item);
+    if (position !== undefined) claims.set(position, claims.has(position) ? null : item);
+  }
+  // A lookup can name an offscreen endpoint. Its submitted twins still compete.
+  const positions = new Map<string, number[]>();
+  for (const [position, record] of submitted.entries()) {
+    if (record.originKind !== "log" || record.timestampEpoch === null) continue;
+    const key = archivePeerKey(record);
+    const group = positions.get(key);
+    if (group) group.push(position);
+    else positions.set(key, [position]);
+  }
+
+  const unresolved = new Set<number>();
+  for (const group of positions.values()) {
+    if (group.length === 1) continue;
+    const proven = new Set<EvtxRecord>();
+    for (const position of group) {
+      const item = claims.get(position);
+      if (!item || (item.timestampMs === window.centerMs && window.offCenterRecordOrdinals?.has(position))) break;
+      const owner = claimedArchiveRecord(item, submitted, disputedOrdinals);
+      if (!owner || !isLoaded(owner) || proven.has(owner)) break;
+      proven.add(owner);
+    }
+    if (proven.size !== group.length) {
+      for (const position of group) unresolved.add(position);
+    }
+  }
+  return unresolved;
+}
+
+function claimedArchiveRecord(
   candidate: TimelineItem,
   submitted: readonly EvtxRecord[],
-  ordinal: number,
-): TimelineItem | null {
-  const { origin } = candidate;
-  if (origin.kind !== "log") return null;
+  disputedOrdinals?: ReadonlySet<number>,
+): EvtxRecord | null {
+  const { origin, logInput } = candidate;
+  if (origin.kind !== "log" || logInput?.kind !== "record") return null;
+  const { ordinal } = logInput;
   const record = archiveRecordForEvidence(
     { archiveRecordIndex: ordinal, entryId: origin.recordId, lineNumber: origin.line },
-    submitted,
+    submitted, disputedOrdinals,
   );
-  if (!record || !archivedIdentityMatches(origin, record)) return null;
-
-  const duplicate = submitted.some((record, index) => index !== ordinal && record.originKind === "log" &&
-    record.timestampEpoch === candidate.timestampMs && record.eventRecordId === origin.recordId &&
-    archivedIdentityMatches(origin, record));
-  return duplicate ? null : candidate;
+  return record && record.timestampEpoch === candidate.timestampMs && archivedIdentityMatches(origin, record)
+    ? record : null;
 }
 
 export function bindWindowSelection(
@@ -580,19 +616,29 @@ export function bindWindowSelection(
   const index = buildOriginIndex(loaded, submitted);
   const ordinal = submitted.indexOf(selectedRecord);
   if (!index.has(selectedRecord) || ordinal < 0) return null;
+  let unresolvedArchive: ReadonlySet<number> | undefined;
+  const verifyArchive = (item: TimelineItem) => {
+    if (item.logInput?.kind !== "record") return null;
+    const owner = claimedArchiveRecord(item, submitted, disputedOrdinals);
+    if (!owner || !index.has(owner)) return null;
+    unresolvedArchive ??= unresolvedArchivePositions(submitted, window, index.has, disputedOrdinals);
+    return unresolvedArchive.has(item.logInput.ordinal) ? null : item;
+  };
 
-  // An ordered, contiguous prefix past the center includes every item tied at that instant.
+  // A contiguous prefix closes a timestamp only after reading a strictly later item.
   const last = window.items[window.items.length - 1];
-  const passedCenter = !window.hasUnreadGap && last && last.timestampMs > window.centerMs;
+  const timestampComplete = (timestampMs: number) => window.complete ||
+    (timestampMs === window.centerMs && window.centerComplete === true) ||
+    (!window.hasUnreadGap && last !== undefined && last.timestampMs > timestampMs);
   let candidate: TimelineItem | null = null;
-  if ((window.complete || window.centerComplete || passedCenter) &&
+  if (timestampComplete(window.centerMs) &&
     submitted.lastIndexOf(selectedRecord) === ordinal && !window.offCenterRecordOrdinals?.has(ordinal) &&
     !disputedOrdinals?.has(ordinal)) {
     // Count ordinal claims before provenance or visibility can hide a conflict.
     const claims = window.items.filter((item) => recordOrdinal(item) === ordinal);
     const claim = claims.length === 1 && claims[0]?.timestampMs === window.centerMs ? claims[0] : undefined;
     if (claim && selectedRecord.originKind === "log") {
-      candidate = verifiedArchiveItem(claim, submitted, ordinal);
+      candidate = verifyArchive(claim);
     } else if (claim?.origin.kind === "event") {
       const observed = observedProcessIds?.get(ordinal);
       if ((observed === undefined || claim.origin.processId == null || claim.origin.processId === observed) &&
@@ -603,7 +649,7 @@ export function bindWindowSelection(
   const disputed = new Set<number>();
   const { duplicateOriginIds } = conflictingOriginIds(window.items, [], [], undefined, disputed, undefined, submitted);
   const occurrences: ReadonlyMap<string, TimelineItem> = new Map(window.items.map(item => [timelineOriginId(item.origin), item]));
-  const verifiedMember = (item: TimelineItem) => {
+  const verifiedOccurrence = (item: TimelineItem, purpose: "navigation" | "membership") => {
     const { origin } = item;
     const id = timelineOriginId(origin);
     const observed = occurrences.get(id);
@@ -613,13 +659,16 @@ export function bindWindowSelection(
     const position = recordOrdinal(item);
     if (position === undefined || disputed.has(position) || disputedOrdinals?.has(position)) return false;
     if (origin.kind === "log") {
-      return submitted[position]?.timestampEpoch === item.timestampMs &&
-        verifiedArchiveItem(item, submitted, position) !== null;
+      return submitted[position]?.timestampEpoch === item.timestampMs && verifyArchive(item) !== null;
     }
     const record = submitted[position];
-    return !!record && !record.computerMissing && submittedEventTime(record) === item.timestampMs &&
+    return !!record && (purpose === "navigation" || !record.computerMissing) &&
+      submittedEventTime(record) === item.timestampMs &&
       (record.timestampEpoch !== null || observed !== undefined) && soleRecordForOrigin(origin, index) === record;
   };
+  const verifiedMember = (item: TimelineItem) => verifiedOccurrence(item, "membership");
+  const verifiedEvent = (item: TimelineItem) =>
+    item.origin.kind === "event" && verifiedOccurrence(item, "navigation");
   const nearbyCandidates = () => {
     const blocked = new Set(disputed);
     const seen = new Set<number>();
@@ -660,8 +709,9 @@ export function bindWindowSelection(
     verifiedId = window.items.some((item) => item !== selected && timelineOriginId(item.origin) === id) ? null : id;
     return verifiedId;
   };
-  return { selected, nearbyCandidates, uniqueSelectedId, verifiedMember, duplicateOriginIds, occurrences,
-    window, sessionKey: window.sessionKey, inputRecords: submitted };
+  return { selected, archiveSelection: selectedRecord.originKind === "log",
+    nearbyCandidates, uniqueSelectedId, verifiedMember, verifiedEvent, verifyArchive, timestampComplete,
+    duplicateOriginIds, occurrences, window, sessionKey: window.sessionKey, inputRecords: submitted };
 }
 
 export function bindDetailContext(

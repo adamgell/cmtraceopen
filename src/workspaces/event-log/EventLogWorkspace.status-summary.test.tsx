@@ -3126,7 +3126,7 @@ describe("EventLogWorkspace status summary", () => {
       expect(writeText).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/message 1[\s\S]*message 2/));
     });
 
-    it("pages linked items only for the expanded dock with Table Links hidden and Insights selected", async () => {
+    it.each([false, true])("pages linked items only for the expanded dock with Table Links hidden (grouped with recovered time: %s)", async recovered => {
       const { DEFAULT_CORRELATION_WINDOW_DEPS } = await import("./evtx-correlation-window");
       const centerRecord = { ...recordFor(1), activityId: "x" };
       const records = [centerRecord, { ...recordFor(2), activityId: "x" }];
@@ -3135,7 +3135,14 @@ describe("EventLogWorkspace status summary", () => {
         if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
         return { ...item, origin: { ...item.origin, inputOrdinal, activityId } };
       });
-      loadFiles(records);
+      loadFiles(recovered ? [
+        { ...centerRecord, timestampEpoch: null, timestamp: new Date(centerRecord.timestampEpoch).toISOString() },
+        records[1], recordFor(3),
+      ] : records);
+      if (recovered) {
+        useEvtxStore.setState({ filterEventIds: "101-102" });
+        useEvtxLayoutStore.getState().setPanel("insights", false);
+      }
       const columns = defaultColumnConfig();
       useEvtxStore.setState({ selectedRecordId: 1,
         columnConfig: { ...columns, order: columns.order.filter(id => id !== "links") } });
@@ -3183,11 +3190,27 @@ describe("EventLogWorkspace status summary", () => {
       await act(async () => { await import("./EvtxCorrelationDock"); });
       await settle();
       expectIdle();
+      if (recovered) {
+        act(() => useEvtxLayoutStore.getState().setActiveView("grouped"));
+        await settle();
+        // Grouped builds its own membership index before the dock requests linked items.
+        expect(query).not.toHaveBeenCalled();
+        table.edges.mockClear();
+        table.origins.mockClear();
+      }
       fireEvent.click(screen.getByRole("button", { name: "Expand correlation" }));
       await settle();
       await settle();
-      expect(screen.getByRole("tabpanel", { name: "Table" })).toBeVisible();
-      expect(screen.getByRole("tab", { name: /^Insights/, selected: true })).toBeVisible();
+      if (recovered) {
+        expect(useEvtxLayoutStore.getState()).toMatchObject({ activeView: "grouped", panels: { insights: false } });
+        expect(query).toHaveBeenCalledWith(status.sessionId, center - 75_000, center + 75_000, expect.any(Number));
+        const dock = screen.getByRole("region", { name: "Correlation dock" });
+        expect(within(dock).getByRole("button", { name: /message 1, Selected$/ })).toBeVisible();
+        expect.soft(dock).toHaveTextContent("Links and strengths are computed over the 2 events visible.");
+      } else {
+        expect(screen.getByRole("tabpanel", { name: "Table" })).toBeVisible();
+        expect(screen.getByRole("tab", { name: /^Insights/, selected: true })).toBeVisible();
+      }
       expect(screen.queryByRole("columnheader", { name: "Links" })).toBeNull();
       expect(query).toHaveBeenCalledTimes(1);
       expect(table.edges).toHaveBeenCalledTimes(1);

@@ -41,21 +41,26 @@ export function isUniqueArchiveTarget(target: EvtxRecord, records: readonly Evtx
   return found;
 }
 
-/** Recheck the verified analysis input against the current table before changing the view. */
-export function showArchiveRecord(target: EvtxRecord): boolean {
-  const state = useEvtxStore.getState();
-  const { records, groupBy, collapsedGroups, timeZoneMode, toggleGroup } = state;
-  if (state.isLoading || !isUniqueArchiveTarget(target, records)) return false;
-  const now = Date.now();
-  const visible = selectVisibleRecords({
+/** Recheck the submitted object against the filters in effect at activation. */
+export function isRecordVisible(
+  target: EvtxRecord, state: ReturnType<typeof useEvtxStore.getState>,
+  nowEpoch = state.sourceMode === "files" ? filesWindowAnchor(state.records, Date.now()) : Date.now(),
+): boolean {
+  return selectVisibleRecords({
     ...comparisonVisibility(state),
-    records,
+    records: state.records,
     timeWindow: state.timeWindow,
-    nowEpoch: state.sourceMode === "files" ? filesWindowAnchor(records, now) : now,
+    nowEpoch,
     timeRange: state.timeRange,
     scopeRecords: state.recordScope?.records ?? null,
-  });
-  if (!visible.includes(target)) return false;
+  }).includes(target);
+}
+
+/** Recheck the verified analysis input against the current table before changing the view. */
+export function showArchiveRecord(target: EvtxRecord, nowEpoch?: number): boolean {
+  const state = useEvtxStore.getState();
+  const { records, groupBy, collapsedGroups, timeZoneMode, toggleGroup } = state;
+  if (state.isLoading || !isUniqueArchiveTarget(target, records) || !isRecordVisible(target, state, nowEpoch)) return false;
 
   if (collapsedGroups.size > 0) {
     // Include child groups hidden beneath a collapsed parent.
