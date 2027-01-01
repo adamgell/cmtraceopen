@@ -1613,13 +1613,10 @@ describe("items (the Correlation view and the Chains tab)", () => {
     }
   });
 
-  it.each([
-    ["x", false], ["y", false], ["x", true], ["y", true],
-  ] as const)("checks two supported ActivityId citations against resolved x events (second value %s, needItems %s)", async (second, needItems) => {
-    const { detailLinks } = await import("./evtx-detail-context-model");
-    const session = new FakeSession({ itemCount: 3, pairs: [[0, 1], [0, 1], [0, 2]] });
+  function supportedActivities(second: string, observed = "x", revision = 1) {
+    const session = new FakeSession({ revision, itemCount: 3, pairs: [[0, 1], [0, 1], [0, 2]] });
     for (const [index, edge] of session.edges.slice(0, 2).entries()) {
-      edge.key.value = index === 0 ? "x" : second;
+      edge.key.value = index === 0 ? observed : second;
       for (const row of edge.evidence) row.value = edge.key.value;
     }
     const other = requireFixture(session.edges[2]);
@@ -1627,11 +1624,67 @@ describe("items (the Correlation view and the Chains tab)", () => {
     const records = session.items.map(({ origin, timestampMs }, inputOrdinal) => {
       if (origin.kind !== "event") throw new Error("Expected an event fixture");
       origin.inputOrdinal = inputOrdinal;
-      origin.activityId = inputOrdinal < 2 ? "x" : other.key.value;
+      origin.activityId = inputOrdinal < 2 ? observed : other.key.value;
       if (inputOrdinal === 0) origin.relatedActivityId = other.key.value;
       return { ...recordFor(origin.recordId), computer: "HOST", eventId: origin.eventId, timestampEpoch: timestampMs,
         activityId: origin.activityId };
     });
+    return { session, records, other };
+  }
+
+  it.each(["x", "y", "one-sided x", "empty x"])("keeps a disputed ActivityId pair out of a shorter counts preview after a pending gap (%s first)", async (first) => {
+    const { session, records, other } = supportedActivities("y");
+    // The same field and value still support item-0's independent pair with item-2.
+    other.key.value = "x";
+    for (const row of other.evidence) {
+      row.field = "activityId";
+      row.value = "x";
+    }
+    const peer = requireFixture(session.items[2]).origin;
+    if (peer.kind !== "event") throw new Error("Expected an event fixture");
+    peer.activityId = "x";
+    requireFixture(records[2]).activityId = "x";
+    const evidenceCount = first === "one-sided x" ? 1 : first === "empty x" ? 0 : 2;
+    if (evidenceCount < 2) {
+      const x = requireFixture(session.edges[0]);
+      const y = requireFixture(session.edges[1]);
+      // Both supported citations follow the retry prefix.
+      session.edges.splice(0, 3, { ...x, id: "partial-x", evidence: x.evidence.slice(0, evidenceCount) }, other, x, y);
+    } else {
+      session.edges.push(...session.edges.splice(first === "x" ? 1 : 0, 1));
+    }
+    expect(session.edges.slice(0, 2).map(edge => [edge.toId, edge.key.value, edge.evidence.length])).toEqual([
+      ["item-1", first === "y" ? "y" : "x", evidenceCount], ["item-2", "x", 2],
+    ]);
+    const props = session.props({ inputRecords: records, initialPage: { ...session.page(), edgesPreview: session.edges.slice() } });
+    const { result, rerender } = renderHook(input => useEvtxCorrelation(input), { initialProps: props });
+    const partners = () => result.current.counts?.model.linkedPairs.map(pair => pair.right);
+    await waitFor(() => expect(result.current.edges.complete).toBe(true));
+    expect(partners()).toEqual(["item-2"]);
+    rerender({ ...props, status: null, initialPage: null, pending: true });
+    expect(result.current.stage).toBe("pending");
+    session.failEdgePages.remaining = 99;
+    rerender({ ...props, initialPage: { ...session.page(), edgesPreview: session.edges.slice(0, 2) } });
+    await waitFor(() => expect(result.current.edges).toMatchObject({ loaded: 2, complete: false, error: "edges down" }));
+    expect(result.current.stage).toBe("edgesOnly");
+    expect.soft(partners()).toEqual(["item-2"]);
+    expect.soft(result.current.linkPartners.get("item-0")).toBe(1);
+    expect(session.edgeCalls.map(call => call.offset)).toEqual([2, 2, 2]);
+    expect(session.originCalls).toEqual([]);
+
+    const next = supportedActivities("y", "y", session.revision + 1);
+    rerender(next.session.props({ inputRecords: next.records }));
+    await waitFor(() => expect(result.current.counts?.builtFor).toBe(`${session.id}:${next.session.revision}`));
+    expect(partners()).toEqual(["item-1", "item-2"]);
+    expect(next.session.edgeCalls).toEqual([]);
+    expect(next.session.originCalls).toEqual([]);
+  });
+
+  it.each([
+    ["x", false], ["y", false], ["x", true], ["y", true],
+  ] as const)("checks two supported ActivityId citations against resolved x events (second value %s, needItems %s)", async (second, needItems) => {
+    const { detailLinks } = await import("./evtx-detail-context-model");
+    const { session, records, other } = supportedActivities(second);
     const props = session.props({ needItems, inputRecords: records });
     const { result } = renderHook(() => useEvtxCorrelation(props));
     if (!needItems) {

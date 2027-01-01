@@ -349,6 +349,8 @@ interface RevisionEvidence {
   ambiguousPositionIds: Set<string>;
   conflictingFields: Map<number, readonly string[]>;
   positionClaims: Map<number, PositionClaim>;
+  competingCitations: Map<string, PositionClaim>;
+  disputedPairFields: Map<string, Set<string>>;
   firstOrdinalById: Map<string, number>;
   disputedOriginIds: Set<string>;
   disputedOrdinals: Set<number>;
@@ -385,7 +387,6 @@ interface SessionCache extends RevisionEvidence {
   itemsFor?: LoadedEdges;
   detail?: ModelState;
   disputedFields: Map<string, readonly string[]>;
-  competingCitations: Map<string, PositionClaim>;
 }
 
 /** A validated occurrence can disprove an edge before its duplicate group can supply an item. */
@@ -406,13 +407,24 @@ function rememberVerifiedFields(cache: SessionCache, ordinal: number) {
 
 /** Rebuild from the cached observations so a disputed bridge can split a component before ranking. */
 function applyLinkDisputes(cache: SessionCache, detailOnly = false) {
-  const { counts, detail, edges, disputedFields, identityConflictIds, competingCitations } = cache;
-  if (!counts || !edges || (!disputedFields.size && !identityConflictIds.size && !competingCitations.size)) return;
+  const { counts, detail, edges, disputedFields, identityConflictIds, competingCitations, disputedPairFields } = cache;
+  const checkCitations = competingCitations.size > 0 || disputedPairFields.size > 0;
+  if (!counts || !edges || (!disputedFields.size && !identityConflictIds.size && !checkCitations)) return;
+  const canRemember = edges.complete && counts.model.edgeInputComplete && counts.pagedClaims !== undefined;
   const rebuild = (items: readonly TimelineItem[]) => {
     const model = buildCorrelationChains({
       items, timelineEdges: edges.edges, totalTimelineEdges: modelEdgeTotal(edges.totalEdges),
       disputedFields, identityConflictIds, findings: NO_FINDINGS,
-      disputedCitation: competingCitations.size ? row => competingCitationDisagrees(row, competingCitations) : undefined,
+      disputedPairFields,
+      disputedCitation: competingCitations.size ? (row, pairKey, fieldKey) => {
+        if (!competingCitationDisagrees(row, competingCitations)) return false;
+        if (canRemember) {
+          const fields = disputedPairFields.get(pairKey) ?? new Set<string>();
+          fields.add(fieldKey);
+          disputedPairFields.set(pairKey, fields);
+        }
+        return true;
+      } : undefined,
     });
     return { model, linkPartners: linkPartnerCounts(model.linkedPairs) };
   };
@@ -474,13 +486,11 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
   const cacheRef = useRef<SessionCache | null>(null);
   const revisionRef = useRef<RevisionEvidence | null>(null);
   const publishLinkDisputes = useCallback((evidence: RevisionEvidence) => {
-    const cache = cacheRef.current;
-    const competing = cache?.identityConflictIds === evidence.identityConflictIds ? cache.competingCitations : undefined;
     const ids = new Set([...evidence.identityConflictIds, ...evidence.ambiguousPositionIds, ...evidence.disputedOriginIds]);
-    if (!ids.size && !evidence.conflictingFields.size && !competing?.size) return;
+    if (!ids.size && !evidence.conflictingFields.size && !evidence.competingCitations.size) return;
     const fields = new Map(evidence.conflictingFields);
     const claims = new Map<string, PositionClaim>();
-    for (const [id, claim] of competing ?? []) claims.set(id, { ...claim });
+    for (const [id, claim] of evidence.competingCitations) claims.set(id, { ...claim });
     setDisputes(previous => {
       const current = previous?.key === evidence.key && previous.records === options.inputRecords ? previous : undefined;
       return { ...current, key: evidence.key, records: options.inputRecords, links: { ids, fields, competing: claims } };
@@ -523,7 +533,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
     if (key !== null && revisionRef.current?.key !== key) {
       revisionRef.current = {
         key, identityConflictIds: new Set(), ambiguousPositionIds: new Set(), conflictingFields: new Map(),
-        positionClaims: new Map(), firstOrdinalById: new Map(),
+        positionClaims: new Map(), competingCitations: new Map(), disputedPairFields: new Map(), firstOrdinalById: new Map(),
         disputedOriginIds: new Set(), disputedOrdinals: new Set(),
         owners: options.owners ?? new Map(),
         timedLogPositions: options.inputRecords ? options.timedLogPositions ?? new Map() : undefined,
@@ -558,7 +568,7 @@ export function useEvtxCorrelation(options: UseEvtxCorrelationOptions): EvtxCorr
     }
 
     if (cacheRef.current?.page !== initialPage || cacheRef.current?.key !== key) {
-      cacheRef.current = { ...revisionRef.current, page: initialPage, disputedFields: new Map(), competingCitations: new Map() };
+      cacheRef.current = { ...revisionRef.current, page: initialPage, disputedFields: new Map() };
     }
     const cache = cacheRef.current;
     if (retryRef.current) {

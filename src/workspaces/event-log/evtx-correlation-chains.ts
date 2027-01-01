@@ -97,7 +97,8 @@ export interface CorrelationChainInput {
   /** Verified event fields contradicted in this analysis revision, keyed by origin ID. */
   disputedFields?: ReadonlyMap<string, readonly string[]>;
   /** Competing citations veto the affected endpoint field only within their own pair. */
-  disputedCitation?: (row: CorrelationEvidenceRow) => boolean;
+  disputedPairFields?: ReadonlyMap<string, ReadonlySet<string>>;
+  disputedCitation?: (row: CorrelationEvidenceRow, pairKey: string, fieldKey: string) => boolean;
   /** A disputed identity cannot establish a link through any observation. */
   identityConflictIds?: ReadonlySet<string>;
   findings: readonly ChainFindingCoverage[];
@@ -467,6 +468,7 @@ export function projectChainEvidence(
 function reduceByPair(
   observations: readonly Relation[], disputedFields?: CorrelationChainInput["disputedFields"],
   disputedCitation?: CorrelationChainInput["disputedCitation"],
+  disputedPairFields?: CorrelationChainInput["disputedPairFields"],
 ): Relation[] {
   const byPair = new Map<string, Relation[]>();
   for (const observation of observations) {
@@ -479,16 +481,20 @@ function reduceByPair(
     else group.push(observation);
   }
   const ordered = [...byPair.entries()].sort(([a], [b]) => compareStrings(a, b));
-  if (!disputedFields?.size && !disputedCitation) return ordered.map(([, group]) => combine(group));
-  return ordered.flatMap(([, group]) => {
-    let blocked: Set<string> | undefined;
+  if (!disputedFields?.size && !disputedCitation && !disputedPairFields?.size) return ordered.map(([, group]) => combine(group));
+  return ordered.flatMap(([pairKey, group]) => {
+    const retained = disputedPairFields?.get(pairKey);
+    let blocked = retained && new Set(retained);
     if (disputedCitation) {
       const weakest = group.reduce((a, b) => strengthIndex(a.strength) >= strengthIndex(b.strength) ? a : b);
       if (isLinking(weakest.strength)) {
         for (const observation of group) {
           if (observation.strength !== weakest.strength || !citesBothEndpoints(observation)) continue;
           for (const row of observation.evidence) {
-            if (disputedCitation(row)) (blocked ??= new Set<string>()).add(keyOf(row.originId, row.field));
+            const fieldKey = keyOf(row.originId, row.field);
+            if (!blocked?.has(fieldKey) && disputedCitation(row, pairKey, fieldKey)) {
+              (blocked ??= new Set<string>()).add(fieldKey);
+            }
           }
         }
       }
@@ -499,7 +505,7 @@ function reduceByPair(
     if (kept.length === 0) return [];
     const relation = combine(kept);
     // Removing evidence must never promote a candidate to exact or create a link from rejected rows.
-    if (kept.length !== group.length && (relation.rejectedEvidence ||
+    if ((kept.length !== group.length || retained?.size) && (relation.rejectedEvidence ||
         group.some((row) => strengthIndex(row.strength) > strengthIndex(relation.strength)))) return [];
     return [relation];
   });
@@ -781,9 +787,10 @@ export function itemsByOriginId(items: readonly TimelineItem[]): Map<string, Tim
 
 function groupRelations(
   edges: readonly TimelineCorrelationEdge[],
-  { disputedFields, disputedCitation, identityConflictIds }: Pick<CorrelationChainInput, "disputedFields" | "disputedCitation" | "identityConflictIds"> = {},
+  { disputedFields, disputedCitation, disputedPairFields, identityConflictIds }: Pick<CorrelationChainInput,
+    "disputedFields" | "disputedCitation" | "disputedPairFields" | "identityConflictIds"> = {},
 ) {
-  const reduced = reduceByPair(edges.map(classifyTimelineEdge), disputedFields, disputedCitation);
+  const reduced = reduceByPair(edges.map(classifyTimelineEdge), disputedFields, disputedCitation, disputedPairFields);
 
   const links: LinkedRelation[] = [];
   const nonLinking = new Map<string, Relation[]>();
