@@ -18,7 +18,31 @@
 import { create } from "zustand";
 import { useEvtxLayoutStore } from "./evtx-layout-store";
 
+import type { ZoomState } from "./evtx-correlation-overview";
+import type { detailLinks, detailLinkTargets } from "./evtx-detail-context-model";
+import type { EvtxCorrelationData } from "./useEvtxCorrelation";
+
+type DetailTargets = NonNullable<ReturnType<typeof detailLinkTargets>>;
+type DetailZoom = ZoomState & { targets: DetailTargets };
+
+/** Both activation and later evidence updates must identify the same unique direct link chain. */
+export function verifiedDetailChainId(
+  targets: DetailTargets, model: EvtxCorrelationData["model"], links: ReturnType<typeof detailLinks>,
+): string | null {
+  const { selectedId, peers } = targets;
+  if (!model || !selectedId || !links.size) return null;
+  const matches = model.chains.filter(chain => !chain.rejectedEvidence && chain.memberIds.includes(selectedId) &&
+    chain.edges.some(({ left, right, strength }) => {
+      const other = left === selectedId ? right : right === selectedId ? left : null;
+      const peer = other === null ? undefined : peers.get(other);
+      return peer !== undefined && links.get(peer) === strength;
+    }));
+  return matches.length === 1 ? matches[0]?.id ?? null : null;
+}
+
 interface EvtxCorrelationSelectionState {
+  /** Consumed once by the destination view, including when it is already mounted. */
+  detailZoom: DetailZoom | null;
   /** The selected chain's id, or null for none (the view then shows its first chain). */
   selectedChainId: string | null;
   /** The "Not placed" pane is the one shown, in place of a chain's detail. */
@@ -32,17 +56,23 @@ interface EvtxCorrelationSelectionState {
 export const useEvtxCorrelationStore = create<EvtxCorrelationSelectionState>()((set) => ({
   selectedChainId: null,
   unplacedOpen: false,
-  selectChain: (chainId) => set({ selectedChainId: chainId, unplacedOpen: false }),
-  showUnplaced: () => set({ unplacedOpen: true }),
+  detailZoom: null,
+  selectChain: (chainId) => set({ selectedChainId: chainId, unplacedOpen: false, detailZoom: null }),
+  showUnplaced: () => set({ unplacedOpen: true, detailZoom: null }),
 }));
 
 /**
- * Switches to the Correlation view, preselecting `chainId` when one is given. A call without one
- * (the rail card's "Open correlation view") leaves the current selection alone.
+ * A chain or a verified Details range selects its row. Opening the view without a target
+ * preserves the current selection and cancels any pending range.
  */
-export function openCorrelationView(chainId?: string | null): void {
-  if (chainId !== undefined && chainId !== null) {
-    useEvtxCorrelationStore.getState().selectChain(chainId);
+export function openCorrelationView(target?: string | DetailZoom | null): void {
+  const current = useEvtxCorrelationStore.getState();
+  if (typeof target === "string") {
+    current.selectChain(target);
+  } else if (target) {
+    useEvtxCorrelationStore.setState({ selectedChainId: target.chainId, unplacedOpen: false, detailZoom: target });
+  } else if (current.detailZoom) {
+    useEvtxCorrelationStore.setState({ detailZoom: null });
   }
   useEvtxLayoutStore.getState().setActiveView("correlation");
 }

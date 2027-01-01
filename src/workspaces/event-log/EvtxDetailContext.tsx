@@ -6,8 +6,9 @@ import { useUiStore } from "../../stores/ui-store";
 import { correlationSizes } from "./EvtxCorrelationLanes";
 import { EvtxKindChip } from "./EvtxKindChip";
 import { scopeDisclosure } from "./evtx-correlation-copy";
+import { gapsClearCompleteness, UNKNOWN_CORRELATION_GAPS } from "./evtx-correlation-gaps";
 import { sessionKeyOf } from "./evtx-correlation-load";
-import { openCorrelationView, useEvtxCorrelationStore } from "./evtx-correlation-store";
+import { openCorrelationView, useEvtxCorrelationStore, verifiedDetailChainId } from "./evtx-correlation-store";
 import {
   bindDetailContext,
   citedLinkClaims,
@@ -91,7 +92,7 @@ export function useWindowLinks(
     if (conflicts.size || fields || verifiedRows?.size) correlation.rememberLinkConflicts?.(conflicts, fields, verifiedRows);
   }, [conflicts, correlation, preview, targets, edges]);
   const disclosure = links.size > 0 ? scopeDisclosure(correlation.scope) : null;
-  return { targets, requestLinks: demand?.request, links, conflicts, disclosure };
+  return { targets, requestLinks: demand?.request, links, conflicts, disclosure, correlation };
 }
 
 export function EvtxDetailContext({
@@ -108,7 +109,7 @@ export function EvtxDetailContext({
     [visible, status, submitted, selection],
   );
   const active = showContext && status !== null && centerMs !== null;
-  const { window } = useEvtxCorrelationWindow({
+  const { window, reading } = useEvtxCorrelationWindow({
     status, centerMs, active, halfWidthMs: DETAIL_CONTEXT_HALF_WIDTH_MS,
     expectedTotalItems: status?.totalItems,
     widening: { ...widening, selection },
@@ -120,9 +121,24 @@ export function EvtxDetailContext({
     ) : null,
     [active, window, key, loaded, submitted, selection, disputedOrdinals, observedProcessIds],
   );
-  const { links, targets, requestLinks, disclosure } = useWindowLinks(
+  const { links, targets, requestLinks, disclosure, correlation } = useWindowLinks(
     context, active ? window : null, loaded, submitted, disputedOrdinals, observedProcessIds,
   );
+  const counts = correlation.counts;
+  const readingWindow = active && reading && Number.isSafeInteger(centerMs) && selection.originKind !== "log" &&
+    status !== null && status.totalItems > 0 && status.eventItems !== 0 &&
+    (requestLinks !== undefined || correlation.stage !== "unavailable");
+  const readingEdges = targets?.selectedId != null && correlation.stage === "pending";
+  // A retry republishes cached failures while the fresh gap page is still pending.
+  const readingGaps = correlation.nextScan === null && counts?.gaps.previewCut &&
+    counts.gaps !== UNKNOWN_CORRELATION_GAPS && !counts.gaps.global;
+  const readingOrigins = targets?.selectedId != null && correlation.stage === "scanning" &&
+    counts?.builtFor === targets.sessionKey && !counts.updating && counts.edges.complete && counts.edges.error === null &&
+    // Cached origins can skip the scan while the verified model is still being built.
+    (readingGaps || !gapsClearCompleteness(counts.gaps)) &&
+    counts.model.linkedPairs.some(({ left, right }) =>
+      (left === targets.selectedId && targets.peers.has(right)) || (right === targets.selectedId && targets.peers.has(left)));
+  const busy = correlation.error === null && (readingWindow || readingEdges || readingOrigins);
   useEffect(() => {
     if (requestLinks && targets?.selectedId != null) return requestLinks(targets.selectedId, new Set(targets.peers.keys()));
   }, [requestLinks, targets]);
@@ -217,11 +233,26 @@ export function EvtxDetailContext({
         <Link
           as="button"
           type="button"
-          aria-description="Switches the main view to Correlation."
+          aria-description={busy ? "Reading the selected event’s correlation evidence." : "Switches the main view to Correlation."}
+          aria-busy={busy || undefined}
+          aria-disabled={busy || undefined}
           onClick={() => {
-            const selection = useEvtxCorrelationStore.getState();
-            if (selection.unplacedOpen) selection.selectChain(selection.selectedChainId);
-            openCorrelationView();
+            if (busy) return;
+            const live = useEvtxStore.getState();
+            const current = useEvtxCorrelationStore.getState();
+            const chainId = targets && !live.isLoading && live.records === loaded && live.selectedRecordId === selection.id
+              ? verifiedDetailChainId(targets, correlation.model, links) : null;
+            if (chainId && targets?.selected && centerMs !== null) {
+              const peers = new Map([...targets.peers].filter(([, peer]) => links.has(peer)));
+              openCorrelationView({
+                chainId,
+                targets: { ...targets, peers, verifiedRows: new Set([targets.selected, ...peers.values()]) },
+                window: { startMs: centerMs - DETAIL_CONTEXT_HALF_WIDTH_MS, endMs: centerMs + DETAIL_CONTEXT_HALF_WIDTH_MS },
+              });
+            } else {
+              if (current.unplacedOpen) current.selectChain(current.selectedChainId);
+              openCorrelationView();
+            }
             document.getElementById(evtxViewTabId("correlation"))?.focus();
           }}
           style={{

@@ -45,7 +45,8 @@ import { chainKeyEvidence, type CorrelationChain, type CorrelationChainStrength 
 import { archivedIdentityMatches, resolveOriginRecords, soleRecordForOrigin } from "./evtx-origin-record";
 import { loadedOriginIndex, showChainInTable } from "./evtx-correlation-actions";
 import { zoomWindowFor, type ZoomState } from "./evtx-correlation-overview";
-import { useEvtxCorrelationStore } from "./evtx-correlation-store";
+import { useEvtxCorrelationStore, verifiedDetailChainId } from "./evtx-correlation-store";
+import { detailLinks } from "./evtx-detail-context-model";
 import {
   CORRELATION_SEQUENCE_INITIAL,
   buildChainPlot,
@@ -584,23 +585,52 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
   // The zoom band's window is view-local and belongs to its chain: another chain starts from its own
   // default. It reaches the plot as `undefined` for that default (null would mean no window at all)
   // and is never the time-range criterion.
-  const [zoom, setZoom] = useState<(ZoomState & { analysisKey: string | undefined }) | null>(null);
+  const requested = useEvtxCorrelationStore(s => s.detailZoom);
+  const [zoom, setZoom] = useState<(ZoomState & {
+    analysisKey: string | undefined;
+    detail: typeof requested;
+    scale?: TimeWindow | null;
+  }) | null>(null);
   const defaultWindow = selectedChain === null ? null : defaultLaneWindow(selectedChain.startMs, selectedChain.endMs);
   const zoomChainId = selectedChain !== null && defaultWindow !== null ? selectedChain.id : null;
-  const zoomWindow = zoom?.analysisKey === analysisKey ? zoomWindowFor(zoom, zoomChainId) : null;
+  const detail = requested ?? zoom?.detail ?? null;
+  const detailWindow = useMemo(() => {
+    if (!detail || unplacedOpen || detail.chainId !== selectedChainId || detail.chainId !== zoomChainId ||
+      detail.targets.sessionKey !== data.builtFor) return null;
+    const { targets } = detail;
+    const observedProcessIds = data.currentObservedProcessIds ?? targets.observedProcessIds;
+    const verifiedRows = new Set([...targets.verifiedRows].filter(({ origin }) => {
+      if (origin.kind !== "event" || origin.inputOrdinal === undefined) return true;
+      const observed = observedProcessIds?.get(origin.inputOrdinal);
+      return !data.currentDisputedOrdinals?.has(origin.inputOrdinal) &&
+        (observed === undefined || origin.processId == null || observed === origin.processId);
+    }));
+    const links = detailLinks({ ...targets, observedProcessIds, verifiedRows }, data);
+    return verifiedDetailChainId(targets, data.model, links) === detail.chainId ? detail.window : null;
+  }, [detail, unplacedOpen, selectedChainId, zoomChainId, data]);
+  const zoomWindow = detail ? detailWindow : zoom?.analysisKey === analysisKey ? zoomWindowFor(zoom, zoomChainId) : null;
+  // A manual move keeps the scale of a short chain, without retaining the automatic selection proof.
+  const scaleWindow = detailWindow ?? (zoomWindow ? zoom?.scale ?? null : null);
   const defaultStartMs = defaultWindow?.startMs;
   const defaultEndMs = defaultWindow?.endMs;
   const bandWindow: TimeWindow | null = zoomWindow ?? defaultWindow;
   const onBandChange = useCallback(
     (next: TimeWindow | null) => {
       if (zoomChainId === null) return;
+      if (next && zoomWindow && next.startMs === zoomWindow.startMs && next.endMs === zoomWindow.endMs) {
+        // Escape invokes the handler from pointer-down. Restore its zoom so current evidence can verify it again.
+        setZoom(zoom);
+        return;
+      }
       // A window equal to the chain's default IS the default, so it is stored as no override: a drag
       // cancelled with Escape, or a move that lands exactly on it, must not freeze the plot at a
       // concrete window and stop it following the default when a live rebuild changes it.
       const isDefault = next !== null && next.startMs === defaultStartMs && next.endMs === defaultEndMs;
-      setZoom(next === null || isDefault ? null : { analysisKey, chainId: zoomChainId, window: next });
+      setZoom(next === null || isDefault ? null : {
+        analysisKey, chainId: zoomChainId, window: next, detail: null, scale: scaleWindow,
+      });
     },
-    [analysisKey, zoomChainId, defaultStartMs, defaultEndMs],
+    [analysisKey, zoomChainId, defaultStartMs, defaultEndMs, scaleWindow, zoomWindow, zoom],
   );
   const plot = useMemo(
     () =>
@@ -617,10 +647,16 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
         : null,
     [chain, model, hasItems, itemsById, narrowed, gaps, nearby, zoomWindow],
   );
-  // Keep the band only while the same chain retains a loaded position in this analysis.
-  useEffect(() => {
-    setZoom(null);
-  }, [analysisKey, zoomChainId]);
+  // Consume only the request rendered here. A newer activation owns its own range.
+  useLayoutEffect(() => {
+    if (requested) {
+      if (useEvtxCorrelationStore.getState().detailZoom !== requested) return;
+      setZoom(detailWindow ? { analysisKey, chainId: requested.chainId, window: detailWindow, detail: requested } : null);
+      useEvtxCorrelationStore.setState({ detailZoom: null });
+    } else if (zoom && !zoomWindow) {
+      setZoom(null);
+    }
+  }, [requested, analysisKey, detailWindow, zoom, zoomWindow]);
   const detachedMarkerRef = useRef<HTMLButtonElement | null>(null);
   useLayoutEffect(() => {
     if (plot !== null) return;
@@ -1239,6 +1275,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
                   selectedId={chain.id}
                   analysisKey={analysisKey}
                   window={bandWindow}
+                  detailWindow={scaleWindow}
                   onWindowChange={onBandChange}
                   timeZoneMode={timeZoneMode}
                   sizes={sizes}

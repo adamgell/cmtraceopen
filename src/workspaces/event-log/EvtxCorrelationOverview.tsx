@@ -134,6 +134,8 @@ interface EvtxCorrelationOverviewProps {
    * Null when the selected chain has no loaded position, so there is no band to show.
    */
   window: TimeWindow | null;
+  /** The initial Details interval stays on the scale while the operator moves the band. */
+  detailWindow?: TimeWindow | null;
   /** The operator moved the band, or null to go back to the chain's default window (Home). */
   onWindowChange: (window: TimeWindow | null) => void;
   timeZoneMode: EvtxTimeZoneMode;
@@ -159,6 +161,7 @@ export function EvtxCorrelationOverview({
   selectedId,
   analysisKey,
   window: bandWindow,
+  detailWindow,
   onWindowChange,
   timeZoneMode,
   sizes,
@@ -168,7 +171,14 @@ export function EvtxCorrelationOverview({
   const { cardSecondary } = useRailTextColors();
   const themeId = useUiStore((s) => s.themeId);
   const washOpacity = useMemo(() => overviewBandOpacity(getThemeById(themeId)), [themeId]);
-  const domain = useMemo(() => overviewDomain(chains), [chains]);
+  const domain = useMemo(() => {
+    const extent = overviewDomain(chains);
+    if (!extent || !detailWindow) return extent;
+    return {
+      startMs: Math.min(extent.startMs, detailWindow.startMs),
+      endMs: Math.max(extent.endMs, detailWindow.endMs),
+    };
+  }, [chains, detailWindow]);
   const { bars, undrawn } = useMemo(
     () => overviewBars(chains, selectedId, domain),
     [chains, selectedId, domain],
@@ -179,6 +189,7 @@ export function EvtxCorrelationOverview({
     pointerId: number;
     lastMs: number;
     drag: BandDrag;
+    restore: typeof onWindowChange;
     pending: TimeWindow[];
   } | null>(null);
   // What the effect below needs when the domain changes, without re-running when they change.
@@ -306,6 +317,7 @@ export function EvtxCorrelationOverview({
       pointerId: event.pointerId,
       lastMs: ms,
       drag: { part, origin: bandWindow, grabMs: ms },
+      restore: onWindowChange,
       pending: [],
     };
     event.currentTarget.focus({ preventScroll: true });
@@ -342,7 +354,7 @@ export function EvtxCorrelationOverview({
       const current = dragRef.current;
       if (current !== null) {
         dragRef.current = null;
-        onWindowChange(current.drag.origin);
+        current.restore(current.drag.origin);
       }
       return;
     }

@@ -256,6 +256,275 @@ describe("the overview strip in the view (spec 8.11)", () => {
     expect(axisLabels()).not.toEqual(initial);
   });
 
+  async function showDetails(single = false) {
+    const { EvtxDetailContext } = await import("./EvtxDetailContext");
+    const { DEFAULT_CORRELATION_WINDOW_DEPS } = await import("./evtx-correlation-window");
+    // Without the outer pairs the only chain spans one second. Event 400 remains unlinked.
+    const edges = (single ? [401] : [1, 401, 901]).map(id => synthetic(String(id), rid(id), rid(id + 1)));
+    const ids = single ? [400, 401, 402] : [1, 2, 400, 401, 402, 901, 902];
+    const records = ids.map(id => ({
+      ...recordFor(id), activityId: edges.find(edge => edge.fromId === rid(id) || edge.toId === rid(id))?.key.value ?? null,
+    }));
+    const selected = requireFixture(records.find(row => row.id === 401));
+    const items = records.map(({ id, timestampEpoch, activityId }, inputOrdinal) => {
+      const item = eventItem(id, timestampEpoch);
+      if (item.origin.kind !== "event") throw new Error("Expected event fixture");
+      return { ...item, origin: { ...item.origin, inputOrdinal, activityId } };
+    });
+    const scope = { visibleCount: records.length, loadedCount: records.length, textLogCount: 0 };
+    const data = { ...makeData({ items, edges, scope }), inputRecords: records, duplicateOriginIds: new Set<string>() };
+    const chainFor = (id: number) => requireFixture(data.model?.chains.find(row => row.memberIds.includes(rid(id))));
+    let session = { sessionId: "session", revision: 1, totalItems: items.length };
+    const read = deferred<void>();
+    const query = vi.spyOn(DEFAULT_CORRELATION_WINDOW_DEPS, "queryWindow").mockImplementation(async (_, startMs, endMs) => {
+      await read.promise;
+      const rows = items.filter(item => item.timestampMs >= startMs && item.timestampMs <= endMs);
+      return {
+        ...session, startMs, endMs, items: rows, offset: items.filter(item => item.timestampMs < startMs).length,
+        windowItems: rows.length, windowItemsBeforeCenter: rows.filter(item => item.timestampMs < (startMs + endMs) / 2).length,
+        nextOffset: null, omittedItems: 0, serializedBytes: 1_024,
+      };
+    });
+    const layout = useEvtxLayoutStore.getState();
+    onTestFinished(() => { query.mockRestore(); useEvtxLayoutStore.setState(layout); });
+    vi.useFakeTimers();
+    useEvtxStore.setState({ records, selectedRecordId: selected.id });
+    useEvtxLayoutStore.setState({ activeView: "table", railTab: "details", panels: { ...layout.panels, insights: true } });
+    if (!single) useEvtxCorrelationStore.getState().selectChain(chainFor(1).id);
+    function Views() {
+      const active = useEvtxLayoutStore(s => s.activeView);
+      return active === "correlation" ? <EvtxCorrelationView /> : (
+        <EvtxDetailContext status={session} loaded={records} submitted={records} selection={selected} headingStyle={{}} />
+      );
+    }
+    const view = (value: EvtxCorrelationData) => <EvtxCorrelationProvider value={value}><Views /></EvtxCorrelationProvider>;
+    const { rerender } = render(view(data));
+    const update = (value: EvtxCorrelationData) => rerender(view(value));
+    const refresh = () => {
+      session = { ...session, revision: 2 };
+      const builtFor = `${session.sessionId}:${session.revision}`;
+      update({ ...data, builtFor, counts: { ...requireFixture(data.counts), builtFor } });
+    };
+    const startScan = (waitingForGaps = false) => update({
+      ...makeData({ items: [], edges, scope, hasItems: false, stage: "scanning", scan: { state: "idle" },
+        gaps: waitingForGaps ? classifyCoverageGaps([], 1) : data.gaps,
+        nextScan: waitingForGaps ? null : { state: "running", progress: null, stoppedBy: null, error: null } }),
+      inputRecords: records,
+    });
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+    expect(query).toHaveBeenCalled();
+    const finishRead = async (error?: Error) => {
+      await act(async () => {
+        if (error) read.reject(error);
+        else read.resolve(undefined);
+        await vi.advanceTimersByTimeAsync(1_000);
+      });
+    };
+    const context = within(screen.getByRole("region", { name: "Context ±5 min" }));
+    const open = () => context.getByRole("button", { name: "Open full correlation timeline" });
+    return { context, open, selected, chainFor, data, update, startScan, finishRead, refresh };
+  }
+
+  it.each(["previous chain", "single chain"])("opens the verified Details chain with five minutes on either side of the selected event (%s)", async mode => {
+    const { bandValueText } = await import("./evtx-correlation-overview");
+    const { context, selected, chainFor, finishRead } = await showDetails(mode === "single chain");
+    await finishRead();
+    expect(context.getByRole("listitem", { current: true })).toHaveTextContent("message 401");
+    const nearby = requireFixture(context.getByText("message 400").closest("li"));
+    const peer = requireFixture(context.getByText("message 402").closest("li"));
+    expect(nearby).toBeVisible();
+    expect(within(nearby).queryByRole("img", { name: /link to selected event/i })).toBeNull();
+    expect(within(peer).getByRole("img", { name: "Exact link to selected event" })).toBeVisible();
+    fireEvent.click(context.getByRole("button", { name: "Open full correlation timeline" }));
+    const sequence = screen.getByRole("region", { name: "Sequence" });
+    expect.soft(screen.getByRole("option", { selected: true })).toHaveAttribute("data-chain-id", chainFor(401).id);
+    expect.soft(sequence).toHaveTextContent("message 401");
+    expect.soft(sequence).toHaveTextContent("message 402");
+    expect(sequence).not.toHaveTextContent("message 400");
+    const band = { startMs: selected.timestampEpoch - 300_000, endMs: selected.timestampEpoch + 300_000 };
+    const zoom = screen.queryByRole("slider", { name: "Zoom window of the lane plot" });
+    expect.soft(zoom?.getAttribute("aria-valuenow")).toBe(String(band.startMs));
+    expect(zoom?.getAttribute("aria-valuetext")).toBe(bandValueText(band, "utc"));
+  });
+
+  it("drops the initial Details zoom when the sole verified peer is disputed in the same revision", async () => {
+    const { context, open, selected, data, update, finishRead } = await showDetails();
+    await finishRead();
+    expect(context.getByRole("img", { name: "Exact link to selected event" })).toBeVisible();
+    fireEvent.click(open());
+    const start = String(selected.timestampEpoch - 300_000);
+    expect(slider()).toHaveAttribute("aria-valuenow", start);
+    update({ ...data, linkIdentity: { preview: [], conflictingIds: new Set([rid(2)]) } });
+    expect(slider()).toHaveAttribute("aria-valuenow", start);
+    update({ ...data, linkIdentity: { preview: [], conflictingIds: new Set([rid(2), rid(402)]) } });
+    expect(slider().getAttribute("aria-valuetext")).toMatch(/, 10 s wide$/);
+  });
+
+  it("keeps a manual zoom made after opening Details through Not placed and back to the same chain", async () => {
+    const { open, selected, chainFor, data, update, finishRead } = await showDetails();
+    update({ ...data, unplacedList: { items: unplacedItems(1), total: 1 } });
+    await finishRead();
+    fireEvent.click(open());
+    const chosen = screen.getByRole("option", { selected: true });
+    expect(chosen).toHaveAttribute("data-chain-id", chainFor(401).id);
+    expect(slider()).toHaveAttribute("aria-valuenow", String(selected.timestampEpoch - 300_000));
+    const initial = axisLabels();
+    fireEvent.keyDown(slider(), { key: "ArrowRight" });
+    const moved = axisLabels();
+    const band = slider().getAttribute("aria-valuetext");
+    expect(moved).not.toEqual(initial);
+    fireEvent.click(screen.getByRole("option", { name: /^Not placed/ }));
+    expect(screen.getByTestId("unplaced-pane")).toBeVisible();
+    fireEvent.click(chosen);
+    expect(axisLabels()).toEqual(moved);
+    expect(slider().getAttribute("aria-valuetext")).toBe(band);
+  });
+
+  it.each(["window read", "origin lookup", "edge read", "gap source read", "revision change"])("keeps the Details action focused during a pending %s and opens the verified target once ready", async pending => {
+    const { context, open, selected, chainFor, data, update, startScan, finishRead, refresh } = await showDetails();
+    if (pending === "revision change") {
+      await finishRead();
+      expect(context.getByRole("img", { name: "Exact link to selected event" })).toBeVisible();
+      refresh();
+      expect(context.getByText("Reading context…")).toBeVisible();
+    } else if (pending !== "window read") {
+      if (pending === "edge read") update({ ...UNAVAILABLE_CORRELATION, stage: "pending" });
+      else startScan(pending === "gap source read");
+      await finishRead();
+      expect(context.getByRole("listitem", { current: true })).toHaveTextContent("message 401");
+      expect(context.queryByRole("img", { name: /link to selected event/i })).toBeNull();
+    } else {
+      expect(context.getByText("Reading context…")).toBeVisible();
+    }
+    const action = open();
+    act(() => action.focus());
+    pressEnter(action);
+    expect(useEvtxLayoutStore.getState().activeView).toBe("table");
+    expect(action).toHaveFocus();
+    expect(action.closest('[aria-busy="true"]')).not.toBeNull();
+    if (pending === "window read") await finishRead();
+    else if (pending === "revision change") await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+    else update(data);
+    expect(context.getByRole("img", { name: "Exact link to selected event" })).toBeVisible();
+    expect(open()).toHaveFocus();
+    expect(open().closest('[aria-busy="true"]')).toBeNull();
+    pressEnter(open());
+    expect(screen.getByRole("option", { selected: true })).toHaveAttribute("data-chain-id", chainFor(401).id);
+    expect(slider()).toHaveAttribute("aria-valuenow", String(selected.timestampEpoch - 300_000));
+  });
+
+  it.each([
+    ["sourceLoadFailed", true], ["sourceLoadFailed", false],
+    ["sourcePageRejected", true], ["sourcePageRejected", false],
+  ] as const)("holds the Details action while retrying a cached %s (recovered: %s)", async (failure, recovered) => {
+    const { context, open, selected, chainFor, data, update, finishRead } = await showDetails();
+    const counts = requireFixture(data.counts);
+    const prefix = [{ source: rid(901) }];
+    const gaps = { ...classifyCoverageGaps(prefix, 2), [failure]: true };
+    // The retry republishes cached counts before the fresh source page settles.
+    update({ ...data, stage: "scanning", nextScan: null, gaps, counts: { ...counts, gaps } });
+    await finishRead();
+    expect(context.getByRole("listitem", { current: true })).toHaveTextContent("message 401");
+    expect(context.queryByRole("img", { name: /link to selected event/i })).toBeNull();
+    const action = open();
+    act(() => action.focus());
+    pressEnter(action);
+    expect(useEvtxLayoutStore.getState().activeView).toBe("table");
+    expect(action).toHaveFocus();
+    expect(action.closest('[aria-busy="true"]')).not.toBeNull();
+
+    const settled = recovered ? classifyCoverageGaps([...prefix, { source: rid(902) }], 2) : gaps;
+    const nextCounts = { ...counts, gaps: settled };
+    if (recovered) {
+      // All origins are cached. The hook publishes recovered counts and yields before replacing the old detail.
+      update({ ...data, stage: "scanning", nextScan: null, gaps, counts: nextCounts });
+      expect(context.queryByRole("img", { name: /link to selected event/i })).toBeNull();
+      pressEnter(open());
+      expect(useEvtxLayoutStore.getState().activeView).toBe("table");
+      expect(open()).toHaveFocus();
+      expect(open().closest('[aria-busy="true"]')).not.toBeNull();
+    }
+    update({ ...data, gaps: settled, counts: nextCounts });
+    expect(open()).toHaveFocus();
+    expect(open().closest('[aria-busy="true"]')).toBeNull();
+    if (recovered) expect(context.getByRole("img", { name: "Exact link to selected event" })).toBeVisible();
+    else expect(context.queryByRole("img", { name: /link to selected event/i })).toBeNull();
+    pressEnter(open());
+    expect(screen.getByRole("option", { selected: true })).toHaveAttribute("data-chain-id", chainFor(recovered ? 401 : 1).id);
+    if (recovered) expect(slider()).toHaveAttribute("aria-valuenow", String(selected.timestampEpoch - 300_000));
+    else expect(slider().getAttribute("aria-valuetext")).toMatch(/, 10 s wide$/);
+  });
+
+  it("keeps general Correlation navigation available after a failed Details read", async () => {
+    const { context, open, chainFor, finishRead } = await showDetails();
+    await finishRead(new Error("window unavailable"));
+    expect(context.getByText("Could not read context.")).toBeVisible();
+    expect(open().closest('[aria-busy="true"]')).toBeNull();
+    pressEnter(open());
+    expect(screen.getByRole("option", { selected: true })).toHaveAttribute("data-chain-id", chainFor(1).id);
+    expect(slider().getAttribute("aria-valuetext")).toMatch(/, 10 s wide$/);
+  });
+
+  it("allows general navigation after edge paging ends in an error", async () => {
+    const { open, update, finishRead } = await showDetails();
+    const pending = { ...UNAVAILABLE_CORRELATION, stage: "pending" as const };
+    update(pending);
+    await finishRead();
+    update({ ...pending, error: "Edge read failed" });
+    expect(open().closest('[aria-busy="true"]')).toBeNull();
+    pressEnter(open());
+    expect(screen.getByTestId("correlation-view")).toBeVisible();
+  });
+
+  it.each([true, false])("invalidates only the automatic Details range after a peer dispute following a drag (Escape: %s)", async cancel => {
+    const { open, selected, data, update, finishRead } = await showDetails();
+    await finishRead();
+    fireEvent.click(open());
+    const box = slider();
+    expect(box).toHaveAttribute("aria-valuenow", String(selected.timestampEpoch - 300_000));
+    box.getBoundingClientRect = () => new DOMRect(0, 0, 720, 48);
+    const body = requireFixture(box.querySelector('[data-part="body"]'));
+    const initial = axisLabels();
+    fireEvent.pointerDown(body, { clientX: 100, button: 0, buttons: 1, isPrimary: true, pointerId: 1 });
+    fireEvent.pointerMove(box, { clientX: 220, buttons: 1, pointerId: 1 });
+    const moved = axisLabels();
+    expect(moved).not.toEqual(initial);
+    if (cancel) expect(fireEvent.keyDown(box, { key: "Escape" })).toBe(false);
+    fireEvent.pointerUp(box, { clientX: 220, button: 0, pointerId: 1 });
+    expect(axisLabels()).toEqual(cancel ? initial : moved);
+
+    update({ ...data, linkIdentity: { preview: [], conflictingIds: new Set([rid(402)]) } });
+    if (cancel) expect(slider().getAttribute("aria-valuetext")).toMatch(/, 10 s wide$/);
+    else expect(axisLabels()).toEqual(moved);
+  });
+
+  it("drops a disputed Details zoom after ArrowRight could not move the full-width band", async () => {
+    const { open, data, update, finishRead } = await showDetails(true);
+    await finishRead();
+    fireEvent.click(open());
+    const initial = axisLabels();
+    fireEvent.keyDown(slider(), { key: "ArrowRight" });
+    expect(axisLabels()).toEqual(initial);
+    update({ ...data, linkIdentity: { preview: [], conflictingIds: new Set([rid(402)]) } });
+    expect(screen.getByTestId("lane-plot")).toBeVisible();
+    expect(axisLabels()).not.toEqual(initial);
+  });
+
+  it("keeps a deliberate resize on a short chain through a revision of the same analysis", async () => {
+    const { open, chainFor, refresh, finishRead } = await showDetails(true);
+    await finishRead();
+    fireEvent.click(open());
+    const initial = axisLabels();
+    fireEvent.keyDown(slider(), { key: "ArrowLeft", shiftKey: true });
+    const moved = axisLabels();
+    const band = slider().getAttribute("aria-valuetext");
+    expect(moved).not.toEqual(initial);
+    refresh();
+    expect(screen.getByRole("option", { selected: true })).toHaveAttribute("data-chain-id", chainFor(401).id);
+    expect(axisLabels()).toEqual(moved);
+    expect(slider().getAttribute("aria-valuetext")).toBe(band);
+  });
+
   it("keeps the same chain's zoom through a visit to Not placed", () => {
     show(mixedData({ unplacedList: { items: unplacedItems(1), total: 1 } }));
     const list = screen.getByRole("listbox");
