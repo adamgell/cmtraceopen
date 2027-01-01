@@ -2,13 +2,12 @@ import { useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type Mo
 import { Button, tokens } from "@fluentui/react-components";
 import { getLogListMetrics } from "../../lib/log-accessibility";
 import { useUiStore } from "../../stores/ui-store";
-import { archiveChainRecord, showChainInTable } from "./evtx-correlation-actions";
+import { archiveChainRecord, chainListNotice, showChainInTable, withSelectedChain } from "./evtx-correlation-actions";
 import {
   coverageGapNotice,
   edgeErrorNotice,
   edgeInputNotice,
   keyKindLabel,
-  renderCapNotice,
   scanNotice,
   scopeDisclosure,
   unresolvedNotice,
@@ -65,8 +64,6 @@ export function railChainsFor(
     data.edges.error === null && !data.gaps.global && !data.gaps.previewCut;
   const count = canCount && (linked > 0 || (!unplacedLine && notices.length === 0 && model.counts.coverageBlocked === 0))
     ? linked : null;
-  const cap = renderCapNotice({ ...model, shown: model.chains.length });
-  if (cap) notices.push(cap);
   return { data, model, count, canCount, notices, unplacedLine };
 }
 
@@ -74,7 +71,7 @@ export type RailChains = ReturnType<typeof railChainsFor>;
 
 const STEP_LIMIT = 6;
 
-function selectedCardId(
+function selectedMemberId(
   data: EvtxCorrelationData,
   record: EvtxRecord,
   disputedOrdinals: ReadonlySet<number> | undefined,
@@ -108,12 +105,7 @@ function selectedCardId(
     }
     memberId = id;
   }
-  if (memberId === null) return null;
-  // The shared model already orders the strongest rows first.
-  for (const chain of data.model.chains) {
-    if (chain.memberIds.includes(memberId)) return chain.id;
-  }
-  return null;
+  return memberId;
 }
 
 function returnFocusToPanel(button: HTMLElement) {
@@ -160,14 +152,16 @@ export function EvtxRailChains({ chains, selectedRecord, disputedOrdinals, canRe
   const data = chains?.data;
   const current = chains?.model ? chains.data : null;
   const archiveRows = useEvtxStore((s) => selectedRecord?.originKind === "log" && !s.isLoading ? s.records : null);
-  const selectedId = useMemo(() => {
+  const memberId = useMemo(() => {
     if (!current || !selectedRecord) return null;
     // Verify ownership once per selection, outside the origin loop.
     if (selectedRecord.originKind === "log" && (current.builtFor === null || !archiveRows ||
         !isUniqueArchiveTarget(selectedRecord, archiveRows) ||
         !isUniqueArchiveTarget(selectedRecord, current.inputRecords))) return null;
-    return selectedCardId(current, selectedRecord, disputedOrdinals);
+    return selectedMemberId(current, selectedRecord, disputedOrdinals);
   }, [current, selectedRecord, disputedOrdinals, archiveRows]);
+  const displayed = useMemo(() => current && memberId !== null
+    ? withSelectedChain(current, { memberId }) : current, [current, memberId]);
   const [failure, setFailure] = useState<{ chainId: string; text: string } | null>(null);
   useLayoutEffect(() => {
     setFailure(null);
@@ -192,7 +186,7 @@ export function EvtxRailChains({ chains, selectedRecord, disputedOrdinals, canRe
       </>
     );
   }
-  if (!chains?.model) {
+  if (!chains || !displayed?.model) {
     return (
       <div role="status" style={{ color: text.secondary }}>
         {!data || data.stage === "unavailable"
@@ -202,7 +196,11 @@ export function EvtxRailChains({ chains, selectedRecord, disputedOrdinals, canRe
     );
   }
 
-  const { model, count, notices } = chains;
+  const { model } = displayed;
+  const { count } = chains;
+  const selectedId = memberId === null ? null : model.chains.find(row => row.memberIds.includes(memberId))?.id;
+  const cap = chainListNotice(model);
+  const notices = cap ? [...chains.notices, cap] : chains.notices;
   return (
     <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: "12px", color: text.primary, fontSize: `${font}px` }}>
       {notices.length > 0 && (
@@ -366,7 +364,7 @@ export function EvtxRailChains({ chains, selectedRecord, disputedOrdinals, canRe
                 </ChainAction>
                 {linked && (
                   <ChainAction chainName={chainName} onClick={() => {
-                    const reason = showChainInTable(chain, chains.data, disputedOrdinals);
+                    const reason = showChainInTable(chain, displayed, disputedOrdinals);
                     setFailure(reason === null ? null : { chainId: chain.id, text: reason });
                   }}>
                     Show in table

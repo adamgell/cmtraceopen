@@ -1095,6 +1095,147 @@ describe("the chain list (spec 8.11)", () => {
     expect(fireEvent.keyDown(listbox, { key: "Escape" })).toBe(false);
   });
 
+  function positionedPairsOverCap() {
+    const edges = Array.from({ length: 102 }, (_, i) => synthetic(`e${i}`, rid(2 * i + 1), rid(2 * i + 2)));
+    const records = edges.flatMap(({ key }, i) => [2 * i + 1, 2 * i + 2].map(id => ({
+      ...recordFor(id), activityId: key.value,
+    })));
+    const items = records.map(({ id, timestampEpoch, activityId }, inputOrdinal) => {
+      const item = eventItem(id, timestampEpoch);
+      if (item.origin.kind !== "event") throw new Error("Expected an event fixture");
+      return { ...item, origin: { ...item.origin, inputOrdinal, activityId } };
+    });
+    const scope = { visibleCount: records.length, loadedCount: records.length, textLogCount: 0 };
+    const data = { ...makeData({ items, edges, scope }), inputRecords: records,
+      duplicateOriginIds: new Set<string>(), currentDisputedOrdinals: new Set([202]) };
+    const target = requireFixture(makeData({ items, edges: edges.slice(100, 101) }).model?.chains[0]);
+    return { records, items, edges, scope, data, target };
+  }
+
+  it("builds a deep-equal capped model when positioned items and edges arrive in reverse order", () => {
+    const { items, edges, scope, data } = positionedPairsOverCap();
+    expect(data.model?.omittedCount).toBe(2);
+    const reversed = makeData({ items: [...items].reverse(), edges: [...edges].reverse(), scope });
+    expect(reversed.model).toEqual(data.model);
+  });
+
+  it.each(["pending", "published"])("retires a %s loss when the 101st chain returns outside the cap", (speech) => {
+    vi.useFakeTimers();
+    const { records, items, edges, scope, data, target } = positionedPairsOverCap();
+    useEvtxStore.setState({ records, selectedRecordId: 202 });
+    useEvtxCorrelationStore.getState().selectChain(target.id);
+    const { update } = show(data);
+    const selected = () => screen.getByRole("option", { selected: true });
+    const settle = () => act(() => { vi.advanceTimersByTime(CORRELATION_ANNOUNCE_MS); });
+    const loss = "Could not keep the previous selection";
+    expect(selected()).toHaveAttribute("data-chain-id", target.id);
+
+    const removed = makeData({ items, edges: edges.filter((_, i) => i !== 100), scope, builtFor: "session:2" });
+    update({ ...removed, inputRecords: records, duplicateOriginIds: data.duplicateOriginIds,
+      currentDisputedOrdinals: data.currentDisputedOrdinals });
+    const replacement = requireFixture(removed.model?.chains[0]).id;
+    expect(selected()).toHaveAttribute("data-chain-id", replacement);
+    expect(screen.getByTestId("correlation-notices")).toHaveTextContent(loss);
+    if (speech === "published") {
+      settle();
+      expect(announcer()).toHaveTextContent(loss);
+    }
+
+    update({ ...data, builtFor: "session:3", counts: { ...requireFixture(data.counts), builtFor: "session:3" } });
+    expect(selected()).toHaveAttribute("data-chain-id", replacement);
+    expect(rowTitles()).toEqual(requireFixture(data.model).chains.map(row => row.id));
+    expect.soft(screen.getByTestId("correlation-notices")).not.toHaveTextContent(loss);
+    expect.soft(announcer()).not.toHaveTextContent(loss);
+    settle();
+    expect(announcer()).toHaveTextContent(/^102 chains$/);
+  });
+
+  it("returns to the verified 101st chain when only Not placed disappears on refresh", () => {
+    vi.useFakeTimers();
+    const { records, data, target } = positionedPairsOverCap();
+    useEvtxStore.setState({ records, selectedRecordId: 202 });
+    useEvtxCorrelationStore.getState().selectChain(target.id);
+    const { update } = show({ ...data, unplacedList: { items: unplacedItems(1), total: 1 } });
+    const list = screen.getByRole("listbox");
+    expect(within(list).getByRole("option", { selected: true })).toHaveAttribute("data-chain-id", target.id);
+    fireEvent.keyDown(list, { key: "End" });
+    const copy = within(screen.getByTestId("unplaced-pane")).getByRole("button", { name: "Copy as text" });
+    copy.focus();
+    expect(copy).toHaveFocus();
+
+    update({ ...data, builtFor: "session:2", counts: { ...requireFixture(data.counts), builtFor: "session:2" },
+      unplacedList: { items: [], total: 0 } });
+    expect(screen.queryByTestId("unplaced-pane")).toBeNull();
+    const selected = within(list).getByRole("option", { selected: true });
+    expect.soft(selected).toHaveAttribute("data-chain-id", target.id);
+    expect(list).toHaveFocus();
+    expect(list).toHaveAttribute("aria-activedescendant", selected.id);
+    expect.soft(screen.getByRole("region", { name: "Sequence" })).toHaveTextContent("message 202");
+    expect.soft(screen.getByTestId("correlation-notices")).not.toHaveTextContent("Could not keep the previous selection");
+    act(() => { vi.advanceTimersByTime(CORRELATION_ANNOUNCE_MS); });
+    expect(announcer()).toHaveTextContent(/^102 chains\. Nothing is listed under Not placed any more, showing a chain$/);
+  });
+
+  it("preserves the explicit 101st chain while retrying gap sources with complete detail from the same revision", () => {
+    const { records, data, target } = positionedPairsOverCap();
+    useEvtxStore.setState({ records, selectedRecordId: 202 });
+    useEvtxCorrelationStore.getState().selectChain(target.id);
+    const retry = vi.fn();
+    const gaps = { ...classifyCoverageGaps([], 1), sourceLoadFailed: true };
+    const failed = { ...data, gaps, counts: { ...requireFixture(data.counts), gaps }, retry };
+    const { update } = show(failed);
+    expect(screen.getByRole("option", { selected: true })).toHaveAttribute("data-chain-id", target.id);
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(retry).toHaveBeenCalledOnce();
+    update({ ...failed, stage: "scanning", nextScan: null });
+    expect.soft(useEvtxCorrelationStore.getState()).toMatchObject({ selectedChainId: target.id, selectionSource: "explicit" });
+    expect.soft(screen.getByTestId("correlation-notices")).not.toHaveTextContent("Could not keep the previous selection");
+    update(data);
+    expect(screen.getByRole("option", { selected: true })).toHaveAttribute("data-chain-id", target.id);
+    expect(screen.getByRole("region", { name: "Sequence" })).toHaveTextContent("message 202");
+  });
+
+  it("opens the verified selected chain beyond the first 100 rail cards without displacing a ranked row", async () => {
+    const { EvtxInsightsRail } = await import("./EvtxInsightsRail");
+    const { railChainsFor } = await import("./EvtxRailChains");
+    const { records, data, target } = positionedPairsOverCap();
+    const first = requireFixture(data.model).chains.map(({ id, title }) => ({ id, title }));
+    expect(first).toHaveLength(100);
+    const chains = railChainsFor(data, true, { missing: false, filtered: false }, null);
+    const layout = useEvtxLayoutStore.getState();
+    onTestFinished(() => { useEvtxLayoutStore.setState(layout); });
+    useEvtxLayoutStore.setState({ activeView: "table", railTab: "chains", panels: { ...layout.panels, insights: true } });
+    // Record 203 claims disputed input ordinal 202. Its chain cannot earn an extra card.
+    useEvtxStore.setState({ records, selectedRecordId: 203 });
+    function Views() {
+      const active = useEvtxLayoutStore(s => s.activeView);
+      return active === "correlation" ? <EvtxCorrelationView />
+        : <EvtxInsightsRail summary={null} records={records} chains={chains} />;
+    }
+    render(<EvtxCorrelationProvider value={data}><Views /></EvtxCorrelationProvider>);
+    const panel = screen.getByRole("tabpanel", { name: "Chains 102" });
+    const titles = () => Array.from(panel.querySelectorAll("article"), card => card.getAttribute("aria-label"));
+    const ranked = first.map(row => row.title);
+    expect(titles()).toEqual(ranked);
+    expect(panel.querySelector('article[aria-current="true"]')).toBeNull();
+    expect(panel).toHaveTextContent(/2 omitted/);
+
+    act(() => useEvtxStore.setState({ selectedRecordId: 202 }));
+    expect(titles()).toEqual([...ranked, `${target.title}, contains the selected entry`]);
+    expect(panel).toHaveAccessibleName("Chains 102");
+    expect(panel).toHaveTextContent(/1 omitted/);
+    const card = within(panel).getByRole("article", { current: true });
+    fireEvent.click(within(card).getByRole("button", { name: `Open in correlation view: ${target.title}` }));
+    expect(rowTitles()).toEqual([...first.map(row => row.id), target.id]);
+    expect(screen.getByRole("option", { selected: true })).toHaveAttribute("data-chain-id", target.id);
+    expect(screen.getByText(/chains . strongest first/i)).toHaveTextContent(/^102 chains/i);
+    expect(screen.getByTestId("correlation-notices")).toHaveTextContent(/1 omitted/);
+    const sequence = screen.getByRole("region", { name: "Sequence" });
+    expect(sequence).toHaveTextContent("message 201");
+    expect(sequence).toHaveTextContent("message 202");
+    expect(useEvtxStore.getState().selectedRecordId).toBe(202);
+  });
+
   it("caps at 100 rows and says how many the cap left out, apart from edges that were never loaded", () => {
     const edges: TimelineCorrelationEdge[] = [];
     const items: TimelineItem[] = [];

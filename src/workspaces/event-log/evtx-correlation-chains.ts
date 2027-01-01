@@ -149,7 +149,11 @@ export interface CorrelationLinkedPair {
   endpointObservations?: readonly (readonly CorrelationEvidenceRow[])[];
 }
 
+export type ChainSelection = { memberId: string } | { chainId: string };
+
 export interface CorrelationChainModel {
+  /** Ranked descriptors beyond the ordinary display limit, in the same strongest-first order. */
+  beyondCap?: readonly ReturnType<typeof rankedRow>[];
   /** Ordered rows, capped at `CORRELATION_CHAIN_RENDER_LIMIT`. */
   chains: CorrelationChain[];
   /** Rows before the 100-row render cap. This is NOT about edges that were never loaded. */
@@ -649,15 +653,25 @@ function preferItem(a: TimelineItem, b: TimelineItem): TimelineItem {
     : b;
 }
 
-function toRow(
+function rankedRow(
   id: string,
   strength: CorrelationChainStrength,
   relations: readonly Relation[],
   memberIds: readonly string[],
   itemsById: ReadonlyMap<string, TimelineItem>,
   findings: readonly ChainFindingCoverage[],
+) {
+  const members = uniqueSortedStrings(memberIds);
+  const position = span(members, itemsById);
+  const findingTitle = findings.length > 0 && position.startMs !== null && isLinking(strength)
+    ? coveringFindingTitle(members, findings) : null;
+  return { id, strength, relations, members, memberCount: members.length, ...position, findingTitle };
+}
+
+function toRow(
+  { id, strength, relations, members: all, startMs, endMs, findingTitle }: ReturnType<typeof rankedRow>,
+  itemsById: ReadonlyMap<string, TimelineItem>,
 ): CorrelationChain {
-  const all = uniqueSortedStrings(memberIds);
   const resolved = all
     .filter((member) => itemsById.has(member))
     .sort(
@@ -668,9 +682,6 @@ function toRow(
         ) || compareStrings(a, b),
     );
   const unresolved = all.filter((member) => !itemsById.has(member));
-  const findingTitle = resolved.length > 0 && isLinking(strength)
-    ? coveringFindingTitle(all, findings)
-    : null;
   return {
     id,
     strength,
@@ -700,9 +711,20 @@ function toRow(
       relations.flatMap((relation) => relation.gaps),
       gapId,
     ),
-    ...span(resolved, itemsById),
+    startMs,
+    endMs,
     title: findingTitle ?? derivedTitle(resolved, itemsById),
   };
+}
+
+/** Materialize just the strongest matching descriptor against its snapshot's existing item index. */
+export function resolveOmittedChain(
+  model: CorrelationChainModel, target: ChainSelection, itemsById: ReadonlyMap<string, TimelineItem>,
+): CorrelationChain | null {
+  if ("memberId" in target && !itemsById.has(target.memberId)) return null;
+  const row = model.beyondCap?.find(candidate => "memberId" in target
+    ? candidate.members.includes(target.memberId) : candidate.id === target.chainId);
+  return row ? toRow(row, itemsById) : null;
 }
 
 /** The grouped view needs only endpoints and strength while paging the edge set. */
@@ -802,33 +824,15 @@ export function buildCorrelationChains(
 ): CorrelationChainModel {
   const itemsById = itemsByOriginId(input.items);
   const { components, links, nonLinking, ignoredRelationCount } = groupRelations(input.timelineEdges);
-  const rows: CorrelationChain[] = [];
+  const rows: ReturnType<typeof rankedRow>[] = [];
   for (const componentRelations of components.values()) {
     const { members, strength } = componentSummary(componentRelations);
     const smallest = members.reduce((a, b) => (a < b ? a : b));
-    rows.push(
-      toRow(
-        keyOf("chain", smallest),
-        strength,
-        componentRelations,
-        members,
-        itemsById,
-        input.findings,
-      ),
-    );
+    rows.push(rankedRow(keyOf("chain", smallest), strength, componentRelations, members, itemsById, input.findings));
   }
   for (const [key, group] of nonLinking) {
     const first = group[0] as Relation;
-    rows.push(
-      toRow(
-        key,
-        first.strength,
-        group,
-        group.flatMap(memberSet),
-        itemsById,
-        input.findings,
-      ),
-    );
+    rows.push(rankedRow(key, first.strength, group, group.flatMap(memberSet), itemsById, input.findings));
   }
 
   rows.sort(
@@ -847,12 +851,15 @@ export function buildCorrelationChains(
   };
   for (const row of rows) counts[row.strength] += 1;
 
-  const chains = rows.slice(0, CORRELATION_CHAIN_RENDER_LIMIT);
+  const chains = rows.slice(0, CORRELATION_CHAIN_RENDER_LIMIT).map(row => toRow(row, itemsById));
   const totalIsValid =
     Number.isSafeInteger(input.totalTimelineEdges) &&
     input.totalTimelineEdges >= 0;
+  const omitted = itemsById.size && totalIsValid && input.timelineEdges.length === input.totalTimelineEdges
+    ? rows.slice(CORRELATION_CHAIN_RENDER_LIMIT) : [];
   return {
     chains,
+    ...(omitted.length ? { beyondCap: omitted } : {}),
     totalCount: rows.length,
     omittedCount: rows.length - chains.length,
     edgeInputComplete:

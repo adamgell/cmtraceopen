@@ -1,4 +1,5 @@
-import type { CorrelationChain } from "./evtx-correlation-chains";
+import { CORRELATION_CHAIN_RENDER_LIMIT, resolveOmittedChain, type ChainSelection, type CorrelationChain, type CorrelationChainModel } from "./evtx-correlation-chains";
+import { renderCapNotice } from "./evtx-correlation-copy";
 import { chainTitle } from "./evtx-correlation-view-model";
 import type { EvtxRecordScopeCounts } from "./evtx-filter";
 import { archiveRecordForEvidence, describeScopeCounts } from "./evtx-insights-data";
@@ -8,6 +9,31 @@ import { scopeForChain } from "./evtx-origin-scope";
 import { useEvtxStore } from "./evtx-store";
 import type { EvtxRecord } from "./types";
 import type { EvtxCorrelationData } from "./useEvtxCorrelation";
+
+/** Keep the ranked prefix intact. Table actions must receive the same model that owns the displayed row. */
+export function withSelectedChain(data: EvtxCorrelationData, target: ChainSelection): EvtxCorrelationData {
+  const { model, counts } = data;
+  // A source retry can retain complete detail while the same revision's counts are scanned again.
+  const retainedChoice = "chainId" in target && data.stage === "scanning" && counts !== null &&
+    !counts.updating && counts.builtFor === data.builtFor;
+  if (!model?.beyondCap || model.chains.length !== CORRELATION_CHAIN_RENDER_LIMIT ||
+      (data.stage !== "ready" && !retainedChoice) || data.updating || !data.hasItems || data.error !== null || data.builtFor === null ||
+      !model.edgeInputComplete || !data.edges.complete || data.edges.error !== null || data.scan.state !== "complete" ||
+      model.chains.some(row => "memberId" in target ? row.memberIds.includes(target.memberId) : row.id === target.chainId)) {
+    return data;
+  }
+  const extra = resolveOmittedChain(model, target, data.itemsById);
+  if (!extra || extra.rejectedEvidence || !extra.memberIds.length) return data;
+  return { ...data, model: { ...model, chains: [...model.chains, extra], omittedCount: model.omittedCount - 1 } };
+}
+
+export function chainListNotice(model: CorrelationChainModel): string | null {
+  if (model.chains.length <= CORRELATION_CHAIN_RENDER_LIMIT) {
+    return renderCapNotice({ ...model, shown: model.chains.length });
+  }
+  return model.omittedCount === 0 ? null
+    : `Showing the first ${CORRELATION_CHAIN_RENDER_LIMIT} rows and the selected row of ${model.totalCount.toLocaleString()}. ${model.omittedCount.toLocaleString()} omitted.`;
+}
 
 /** Build on demand so live-tail batches do not repeatedly index every loaded record. */
 export function loadedOriginIndex(inputs: readonly EvtxRecord[]) {
