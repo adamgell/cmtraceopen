@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Regenerates Event Logs inputs and replies for the full dataset, brush, both resizes,
+ * Regenerates Event Logs inputs and replies for the full dataset, both brushes, both resizes,
  * finding and Enrollment triage.
  *
  * Why this exists
@@ -8,8 +8,8 @@
  * Those replies must never be hand-written. A hand-written "no findings" diagnosis for a dataset
  * that holds 11 failed MDM enrollments is a claim the engine cannot make. So this script runs the
  * REAL engine (`EventLogAnalysisSession` in src-tauri/src/event_log/analysis_session.rs) over the
- * fixture's records and writes down exactly what it answers, with the same call sequence the UI
- * makes (event-analysis-session.ts): create, append in chunks of 1,000 records, finalize, every
+ * fixture's events and text entries and records the same call sequence the UI makes
+ * (event-analysis-session.ts). Create, append events then text in separate chunks, finalize, read every
  * timeline page of 1,000, the requested timeline windows, then diagnose with the coverage gaps.
  *
  * Why not the debug IPC bridge (127.0.0.1:1422)
@@ -26,7 +26,7 @@
  * 2. Runs the ignored capture_event_log_replies test for each scope with distinct temporary
  *    input and output paths. The Rust test runs the real analysis engine.
  * 3. Checks the session ID, windows and diagnosis overview and adds provenance for every reply set.
- * 4. Publishes the six input/reply pairs and full window requests together. Each file is staged
+ * 4. Publishes the seven input/reply pairs and full window requests together. Each file is staged
  *    next to its target, existing targets are backed up, and the staged files are renamed into
  *    place (same directory, so each rename is atomic). If a rename fails, the files already
  *    renamed are restored from their backups. A failed or interrupted capture therefore leaves the
@@ -163,7 +163,7 @@ const sourceHash = engineSourceSha256();
 if (process.argv.includes("--check")) {
   const problems = [];
   for (const { name, parseResult, inputPath, repliesPath, inputSha256, timelineWindows, windowFile } of inputs) {
-    const input = engineInput(parseResult);
+    const input = engineInput(parseResult, name);
     if (windowFile && (!existsSync(windowFile.path) || readFileSync(windowFile.path, "utf8") !== windowFile.text)) {
       problems.push(`${name} window requests are missing or differ from the dataset`);
     }
@@ -206,7 +206,7 @@ const engineTreeDirty = git("status", "--porcelain", "--", ...DIRTY_PATHS) !== "
 function capture({ name, parseResult, inputPath: targetInput, repliesPath, inputSha256, timelineWindows, windowFile }, tempDir) {
   const inputPath = path.join(tempDir, `${name}-input.json`);
   const outputPath = path.join(tempDir, `${name}-output.json`);
-  const input = engineInput(parseResult);
+  const input = engineInput(parseResult, name);
   const inputText = JSON.stringify(input);
   writeFileSync(inputPath, JSON.stringify({ input, timelineWindows }));
 
@@ -235,7 +235,7 @@ function capture({ name, parseResult, inputPath: targetInput, repliesPath, input
   const replies = {
     about:
       "Replies captured from the real event-log analysis engine (EventLogAnalysisSession) over the " +
-      "records in event-log-data.ts. Do not edit by hand. Regenerate with " +
+      "inputs in event-log-data.ts. Do not edit by hand. Regenerate with " +
       "`node e2e/fixtures/capture-event-log-replies.mjs`; engineCommit is the commit the engine " +
       "was built from.",
     provenance: {

@@ -4431,6 +4431,10 @@ mod screenshot_replies {
         mut windows: serde_json::Value,
     ) -> serde_json::Value {
         let records: Vec<EvtxRecord> = serde_json::from_value(input["records"].clone()).unwrap();
+        let entries: Vec<LogEntry> = match input.get("entries") {
+            Some(value) => serde_json::from_value(value.clone()).expect("log entry array"),
+            None => Vec::new(),
+        };
         let gaps: Vec<EvtxCoverageGap> =
             serde_json::from_value(input["coverageGaps"].clone()).unwrap();
         let chunk_limit = input["chunkRecordLimit"].as_u64().unwrap() as usize;
@@ -4449,6 +4453,17 @@ mod screenshot_replies {
                 .collect();
             append.push(session.append_inputs(inputs, Vec::new()).unwrap());
             chunk_counts.push(chunk.len());
+        }
+        let mut entry_counts = vec![0; chunk_counts.len()];
+        for chunk in entries.chunks(chunk_limit) {
+            let inputs = chunk
+                .iter()
+                .cloned()
+                .map(EventLogAnalysisLogEntryInput::complete)
+                .collect();
+            append.push(session.append_inputs(Vec::new(), inputs).unwrap());
+            chunk_counts.push(0);
+            entry_counts.push(chunk.len());
         }
         let finalize = session.finalize().unwrap();
         let mut pages = Vec::new();
@@ -4477,6 +4492,7 @@ mod screenshot_replies {
         serde_json::json!({
             "sessionId": session_id,
             "appendChunkRecordCounts": chunk_counts,
+            "appendChunkEntryCounts": entry_counts,
             "diagnoseCoverageGaps": gaps,
             "create": create,
             "append": append,
@@ -4545,6 +4561,7 @@ mod screenshot_replies {
             "-resize-start",
             "-resize-end",
             "-finding",
+            "-brush-text",
             "-triage",
         ] {
             assert_engine_replies(

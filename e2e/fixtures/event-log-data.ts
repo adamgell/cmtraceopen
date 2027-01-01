@@ -24,12 +24,13 @@
  *    field cites the Rust that produces it.
  * 2. The analysis-session and diagnosis replies are NOT written by hand. They are the output of
  *    the real engine (`src-tauri/src/event_log/analysis_session.rs`) run over these records, and
- *    are committed for the full dataset, brush, both resizes, finding and Enrollment triage. Regenerate with
+ *    are committed for the full dataset, both brushes, both resizes, finding and Enrollment triage. Regenerate with
  *    `node e2e/fixtures/capture-event-log-replies.mjs` (see that script's header).
  */
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import type { LogEntry } from "../../src/types/log";
 import type {
   DiagnosisSummary,
   EventLogSourceManifest,
@@ -345,10 +346,37 @@ function timelineWindowRequests({ records }: EvtxParseResult) {
   });
 }
 
-/** Canonical records, coverage gaps and session parameters. */
-export function engineInput(parseResult: EvtxParseResult) {
+const MIXED_BRUSH_START = Date.UTC(2026, 9, 6, 14, 40);
+const MIXED_BRUSH_END = Date.UTC(2026, 9, 6, 15);
+
+/** Keep both boundary neighbors and an untimed line in the open text file. */
+export function buildBrushTextLogs(): LogEntry[] {
+  const path = `${EVENT_LOG_FIXTURE_DIR}\\Timeline.log`;
+  return [MIXED_BRUSH_START - 1, MIXED_BRUSH_START, MIXED_BRUSH_END, null].map((timestamp, index) => ({
+    id: index + 1,
+    lineNumber: index + 1,
+    message: `Event Logs text fixture line ${index + 1}`,
+    component: "Event Logs fixture",
+    timestamp,
+    timestampDisplay: timestamp === null ? null : new Date(timestamp).toISOString(),
+    severity: "Info",
+    thread: null,
+    threadDisplay: null,
+    sourceFile: path,
+    format: "Plain",
+    filePath: path,
+    timezoneOffset: 0,
+  }));
+}
+
+/** Only the mixed brush includes standalone text entries in its canonical input. */
+export function engineInput(parseResult: EvtxParseResult, scope = "full") {
+  const entries = scope === "brush-text" ? buildBrushTextLogs().filter(({ timestamp }) =>
+    timestamp !== null && timestamp >= MIXED_BRUSH_START && timestamp < MIXED_BRUSH_END,
+  ) : undefined;
   return {
     records: parseResult.records,
+    ...(entries && { entries }),
     coverageGaps: parseResult.coverageGaps ?? [],
     chunkRecordLimit: ENGINE_CHUNK_RECORD_LIMIT,
     pageSize: ENGINE_PAGE_SIZE,
@@ -357,8 +385,8 @@ export function engineInput(parseResult: EvtxParseResult) {
 }
 
 /** SHA-256 of the canonical (`JSON.stringify`, fixed key order) engine input. */
-export function engineInputSha256(parseResult: EvtxParseResult): string {
-  return createHash("sha256").update(JSON.stringify(engineInput(parseResult))).digest("hex");
+export function engineInputSha256(parseResult: EvtxParseResult, scope = "full"): string {
+  return createHash("sha256").update(JSON.stringify(engineInput(parseResult, scope))).digest("hex");
 }
 
 /** What the engine saw and answered for one capture; the file is written by the capture script. */
@@ -377,8 +405,9 @@ export interface EngineReplies {
     engineSourceSha256: string;
   };
   sessionId: string;
-  /** Number of records in each `evtx_append_analysis_chunk` call, in call order. */
+  /** Each append carries either Windows events or standalone text entries. */
   appendChunkRecordCounts: number[];
+  appendChunkEntryCounts: number[];
   /** The gaps passed to `evtx_diagnose_analysis_session`. */
   diagnoseCoverageGaps: EvtxCoverageGap[];
   create: EventLogAnalysisSessionStatus;
@@ -419,6 +448,8 @@ export function captureInputs(parseResult: EvtxParseResult) {
     ({ timestampEpoch }) => timestampEpoch != null && timestampEpoch >= from && timestampEpoch < to,
   );
   const brush = range(start, end);
+  const mixedBrush = range(MIXED_BRUSH_START, MIXED_BRUSH_END);
+  if (mixedBrush.length !== 15) throw new Error(`Unexpected mixed brush count: ${mixedBrush.length}`);
   const resizeStart = range(start - interval, end);
   const resizeEnd = range(start - interval, end + interval);
   const finding = parseResult.records.filter(
@@ -430,6 +461,7 @@ export function captureInputs(parseResult: EvtxParseResult) {
   return [
     { name: "full", records: parseResult.records },
     { name: "brush", records: brush },
+    { name: "brush-text", records: mixedBrush },
     { name: "resize-start", records: resizeStart },
     { name: "resize-end", records: resizeEnd },
     { name: "finding", records: finding },
@@ -437,7 +469,7 @@ export function captureInputs(parseResult: EvtxParseResult) {
   ].map(({ name, records }) => {
     const stem = `./event-log-engine${name === "full" ? "" : `-${name}`}`;
     const scoped = { ...parseResult, records, totalRecords: records.length };
-    const inputSha256 = engineInputSha256(scoped);
+    const inputSha256 = engineInputSha256(scoped, name);
     const timelineWindows = name === "full" ? timelineWindowRequests(scoped) : [];
     return {
       name,
@@ -455,7 +487,7 @@ export function captureInputs(parseResult: EvtxParseResult) {
 }
 
 export function loadEngineReplays(parseResult: EvtxParseResult) {
-  const replays: Record<string, { records: EvtxRecord[]; replies: EngineReplies }> = {};
+  const replays: Record<string, { records: EvtxRecord[]; entries: LogEntry[]; replies: EngineReplies }> = {};
   for (const { name, parseResult: scoped, repliesPath, inputSha256: hash, timelineWindows, windowFile } of captureInputs(parseResult)) {
     const replies = JSON.parse(readFileSync(repliesPath, "utf8")) as EngineReplies;
     if (replies.provenance.inputSha256 !== hash || replies.sessionId !== ENGINE_SESSION_ID ||
@@ -463,7 +495,7 @@ export function loadEngineReplays(parseResult: EvtxParseResult) {
       throw new Error(`Stale ${name} engine replies. Regenerate the Event Logs fixtures.`);
     }
     if (replays[hash]) throw new Error(`Duplicate engine input for ${name}`);
-    replays[hash] = { records: scoped.records, replies };
+    replays[hash] = { records: scoped.records, entries: engineInput(scoped, name).entries ?? [], replies };
   }
   return replays;
 }
