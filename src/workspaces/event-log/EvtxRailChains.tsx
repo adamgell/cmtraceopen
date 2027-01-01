@@ -14,6 +14,9 @@ import {
   whyStatement,
 } from "./evtx-correlation-copy";
 import { chainKeyEvidence, projectChainEvidence } from "./evtx-correlation-chains";
+import { gapsClearCompleteness } from "./evtx-correlation-gaps";
+import { recordOrdinal } from "./evtx-correlation-load";
+import { timelineOriginId } from "./unified-timeline";
 import { openCorrelationView, openUnplacedList } from "./evtx-correlation-store";
 import { chainAccessibleName, chainTitle, entriesText, keyHeader, levelOfSeverity, spanText } from "./evtx-correlation-view-model";
 import { ConnectorSwatch, LegendItem } from "./EvtxCorrelationLegendParts";
@@ -28,6 +31,40 @@ import type { EvtxRecord } from "./types";
 import { useEvtxStore } from "./evtx-store";
 import { useEvtxVisualTokens } from "./evtx-visual-tokens";
 import type { EvtxCorrelationData } from "./useEvtxCorrelation";
+
+function affectedOriginNotice(data: EvtxCorrelationData): string | null {
+  const { originIds } = data.gaps;
+  if (!data.origins || !originIds.size) return null;
+  const disputed = data.currentDisputedOrdinals;
+  const unplaced = data.unplacedList;
+  const disputedUnplaced = new Set<string>();
+  if (unplaced && (disputed?.size || unplaced.disputedRows)) {
+    for (const row of unplaced.items) {
+      const ordinal = recordOrdinal(row);
+      if (unplaced.disputedRows?.has(row) || (ordinal !== undefined && disputed?.has(ordinal))) {
+        disputedUnplaced.add(timelineOriginId(row.origin));
+      }
+    }
+  }
+  let count = 0;
+  let eventsOnly = true;
+  for (const id of originIds) {
+    const origin = data.origins.get(id);
+    if (!origin || Array.isArray(origin) || origin.kind === "disputed" ||
+        data.duplicateOriginIds?.has(id) || disputedUnplaced.has(id)) continue;
+    const item = data.itemsById.get(id);
+    const ordinal = origin.kind === "event" ? origin.inputOrdinal : item && recordOrdinal(item);
+    if (ordinal !== undefined && disputed?.has(ordinal)) continue;
+    count++;
+    if (origin.kind === "log") eventsOnly = false;
+  }
+  if (!count) return null;
+  const affected = eventsOnly
+    ? `${count.toLocaleString()} ${count === 1 ? "event" : "events"}`
+    : entriesText(count);
+  const lowerBound = gapsClearCompleteness(data.gaps) || count < originIds.size;
+  return `${lowerBound ? "At least " : ""}${affected} could not be fully correlated, so links involving ${count === 1 ? "it" : "them"} may be missing.`;
+}
 
 /** A retained model can belong to the previous input. Never expose its count or actions. */
 export function railChainsFor(
@@ -61,6 +98,7 @@ export function railChainsFor(
     }),
     edgeErrorNotice(data.edges.error),
     gap,
+    affectedOriginNotice(data),
     scanNotice(data.scan),
     model.ignoredRelationCount > 0 ? "Some relationships lacked distinct endpoints and could not be displayed." : null,
     data.duplicateOriginIds?.size ? "Some entries have conflicting identifiers." : null,
