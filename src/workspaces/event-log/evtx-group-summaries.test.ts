@@ -302,6 +302,40 @@ describe("buildGroupSummaries: recent items", () => {
     );
   });
 
+  it.each(["eventId", "day"] as const)("bounds UTC recovery work per summary build and keeps the newest original records (%s)", field => {
+    let reads = 0;
+    const ordered = Array.from({ length: 64 }, (_, i) => {
+      const iso = field === "day"
+        ? `2026-10-06T00:00:00.000${String(i).padStart(4, "0")}Z`
+        : new Date(DAY_START + i * 1000).toISOString();
+      return { ...rec({ timestampEpoch: null }), get timestamp() { reads += 1; return iso; } };
+    });
+    const records = ordered.map((_, i) => requireValue(ordered[(i * 37) % ordered.length]));
+    const source = input({ records, field, sourceMode: "files", timeWindow: "all" });
+    reads = 0;
+    const [group] = buildGroupSummaries(source).summaries;
+    expect(group.recent).toHaveLength(GROUP_RECENT_ITEMS);
+    group.recent.forEach((record, i) => expect(record).toBe(ordered[ordered.length - 1 - i]));
+    expect(reads).toBeLessThanOrEqual(5 * records.length);
+  });
+
+  it("includes a Windows UTC timestamp without an epoch in the newest eight and the trend", () => {
+    const older = Array.from({ length: GROUP_RECENT_ITEMS }, (_, i) => rec({ at: DAY_START + i * HOUR }));
+    const newest = rec({ timestampEpoch: null, timestamp: new Date(NOW).toISOString() });
+    const records = [...older, newest, rec({ timestampEpoch: null }),
+      rec({ timestampEpoch: null, timestamp: "2026-10-07T01:00:00-00:00" }),
+      rec({ originKind: "log", timestampEpoch: null, timestamp: "2026-10-07T02:00:00Z" })];
+    const { span, summaries } = buildGroupSummaries(input({ records, sourceMode: "files", timeWindow: "all" }));
+    const [group] = summaries;
+    expect.soft(span).toEqual({ startMs: DAY_START, endMs: NOW });
+    expect.soft(group.recent).toEqual([newest, ...older.slice(1).reverse()]);
+    expect.soft(group.lastSeenMs).toBe(NOW);
+    expect.soft(group.count).toBe(older.length + 3);
+    expect.soft(group.unplaced).toBe(2);
+    expect.soft(group.trend[GROUP_TREND_BINS - 1]).toBe(1);
+    expect(group.trend.reduce<number>((sum, bin) => sum + (bin ?? 0), 0)).toBe(older.length + 1);
+  });
+
   it("puts records without a timestamp after every timed one", () => {
     const untimed = rec({ timestampEpoch: null });
     const timed = rec({ at: DAY_START + HOUR });

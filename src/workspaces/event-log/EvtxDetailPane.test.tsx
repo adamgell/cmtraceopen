@@ -579,6 +579,13 @@ describe("EvtxDetailPane rail layout", () => {
     }
   });
 
+  it("shows the recovered Windows UTC time beside the computer in Details", () => {
+    useEvtxStore.setState({ records: [{ ...RECORD, timestampEpoch: null }] });
+    render(<EvtxDetailPane />);
+    const metadata = within(screen.getByText("· TEST-PC"));
+    expect(metadata.getByText("2026-08-22 12:00:00.000")).toBeVisible();
+  });
+
   it.each([
     ["untimed event", ""],
     ["unknown offset", RECORD.timestamp.replace("Z", "-00:00")],
@@ -598,6 +605,8 @@ describe("EvtxDetailPane rail layout", () => {
       render(<EvtxDetailPane visibleRecords={records} submittedRecords={records} contextStatus={status} />);
       await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
       expect(query).not.toHaveBeenCalled();
+      const metadata = within(screen.getByText("· TEST-PC"));
+      expect(metadata.getByText(kind === "archived log line" ? timestamp : "Time unavailable")).toBeVisible();
       const context = within(screen.getByRole("region", { name: "Context ±5 min" }));
       expect(context.getByText(/no usable timestamp/i)).toBeVisible();
       expect(context.queryByRole("listitem")).toBeNull();

@@ -20,6 +20,7 @@ import {
   selectVisibleRecords,
   buildGroupedRows,
   matchesQuickFilter,
+  sortRecords,
   type EvtxRow,
 } from "./evtx-filter";
 import type { EvtxRecord } from "./types";
@@ -27,7 +28,6 @@ import { EVTX_COLUMNS, visibleColumns } from "./evtx-columns";
 import { channelColorIndices, textLogChannelNames } from "./evtx-channel-order";
 import { evtxRowMinWidth, EvtxTimelineHeader, EvtxTimelineRow } from "./EvtxTimelineRow";
 import { selectRecordAndShowDetails } from "./evtx-select-record";
-import { sortForGrid } from "./evtx-row-order";
 import { recordLinkStatus, type RecordLinkCounts } from "./evtx-origin-links";
 
 function evtxRecordKeys(records: readonly EvtxRecord[]): Map<number, string> {
@@ -131,7 +131,7 @@ export function EvtxTimeline({
   );
 
   const sortedRecords = useMemo(() => {
-    return sortForGrid(filteredRecords, sortField, sortDirection);
+    return sortRecords(filteredRecords, sortField, sortDirection);
   }, [filteredRecords, sortField, sortDirection]);
 
   const hasMatches = sortedRecords.length > 0;

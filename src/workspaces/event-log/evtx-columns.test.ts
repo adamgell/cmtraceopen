@@ -195,6 +195,25 @@ describe("the timestamp column", () => {
     expect(columnValue(projection, "timestamp")).toBe("");
   });
 
+  it("formats a recovered UTC event in both zones while preserving archive text and numeric precedence", () => {
+    const timestamp = "2026-08-19T00:00:00.123456Z";
+    const event = record({ timestamp, timestampEpoch: null });
+    for (const zone of ["utc", "local"] as const) {
+      expect(columnValue(event, "timestamp", zone)).toBe(formatEventTime(Date.parse(timestamp), zone, timestamp));
+      expect(columnValue({ ...event, originKind: "log" }, "timestamp", zone)).toBe(timestamp);
+      expect(columnValue(record({ timestampEpoch: 0, timestamp: "2026-08-19T00:00:00Z" }), "timestamp", zone))
+        .toBe(formatEventTime(0, zone));
+    }
+  });
+
+  it("displays only fractional digits supported by the numeric epoch", () => {
+    const shown = (timestamp: string) => columnValue(record({ timestampEpoch: 0, timestamp }), "timestamp", "utc");
+    expect(shown("1970-01-01T01:00:00.0000001+01:00")).toBe("1970-01-01 00:00:00.0000001");
+    for (const text of ["2026-08-19T00:00:00.1234567Z", "invalid.0000008Z", "1970-01-01T00:00:00.0000009-00:00"]) {
+      expect.soft(shown(text)).toBe("1970-01-01 00:00:00.000");
+    }
+  });
+
   it("leaves an unparsed Windows timestamp blank in both zones", () => {
     for (const originKind of ["event", undefined] as const) {
       const event = record({ originKind, timestamp: "raw-timestamp-only", timestampEpoch: null });
