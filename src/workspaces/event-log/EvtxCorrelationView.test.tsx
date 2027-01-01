@@ -2617,12 +2617,90 @@ describe("Copy as text", () => {
     if (ordinal === 1) {
       await waitFor(() => expect(dialog).not.toBeInTheDocument());
       expect(trigger).toHaveAttribute("aria-disabled", "true");
+      expect(trigger).toHaveAttribute("title", "An entry in this chain has conflicting evidence.");
       expect(writeText).not.toHaveBeenCalled();
       return;
     }
     await act(async () => { fireEvent.click(within(dialog).getByRole("button", { name: "Full" })); });
     expect(writeText).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("Key: activityId x"));
   });
+
+  it.each([
+    ["selected recovered", false], ["selected recovered", true],
+    ["unrelated recovered", false], ["unrelated recovered", true],
+    ["failed again", false], ["failed again", true],
+  ] as const)("rechecks Full copy while gap sources retry (%s, pending write: %s)", async (change, pending) => {
+    const prefix = [{ source: rid(8) }];
+    const failed = () => ({ ...classifyCoverageGaps(prefix, 2), sourceLoadFailed: true });
+    const data = pairData({ gaps: failed(), stage: "scanning" });
+    const { update } = show(data);
+    const trigger = screen.getByRole("button", { name: "Copy as text" });
+    const dialog = openChainChoice(trigger);
+    const full = within(dialog).getByRole("button", { name: "Full" });
+    const write = deferred<void>();
+    vi.mocked(writeText).mockReturnValueOnce(write.promise);
+    if (pending) fireEvent.click(full);
+    // The hook publishes the source result before the additional origin lookup finishes.
+    const recovered = change !== "failed again";
+    const gaps = recovered
+      ? classifyCoverageGaps([...prefix, { source: rid(change === "selected recovered" ? 2 : 9) }], 2)
+      : failed();
+    const counts = { ...requireFixture(data.counts), gaps };
+    update({ ...data, counts });
+    expect(screen.getByRole("region", { name: "Sequence" })).toHaveTextContent("first failed");
+    if (recovered) {
+      expect(trigger).toHaveAttribute("aria-disabled", "true");
+      expect.soft(trigger).toHaveAttribute("title", "Coverage changed. Wait for the chain to refresh.");
+    }
+    if (!pending && recovered) {
+      expect(dialog).not.toBeInTheDocument();
+      expect(writeText).not.toHaveBeenCalled();
+      return;
+    }
+    if (!pending) {
+      expect(dialog).toBeInTheDocument();
+      expect(writeText).not.toHaveBeenCalled();
+      fireEvent.click(full);
+    }
+    expect(writeText).toHaveBeenCalledExactlyOnceWith(expect.stringContaining(
+      "Could not load all coverage gap sources after repeated attempts",
+    ));
+    await act(async () => { write.resolve(undefined); await write.promise; });
+    if (recovered) expect(status()).toBeEmptyDOMElement();
+    else expect(status()).toHaveTextContent("Copied the chain as text.");
+  });
+
+  it.each(["placed", "unresolved", "unrelated", "already affected"] as const)(
+    "checks the retained chain's coverage disclosure before Full copy (%s)", async mode => {
+      const gaps = classifyCoverageGaps([{ source: rid(mode === "already affected" ? 1 : 8) }], 1);
+      const data = pairData({
+        gaps, stage: "scanning",
+        ...(mode === "unresolved" ? { items: [eventItem(1, T0)] } : {}),
+      });
+      const chain = requireFixture(data.model?.chains[0]);
+      expect(chain.unresolvedMemberIds.includes(rid(2))).toBe(mode === "unresolved");
+      vi.mocked(writeText).mockResolvedValue(undefined);
+      const { update } = show(data);
+      const trigger = screen.getByRole("button", { name: "Copy as text" });
+      const dialog = openChainChoice(trigger);
+      // Neither list has a general warning. Only the selected chain's disclosure can change.
+      const current = classifyCoverageGaps([{ source: rid(mode === "unrelated" ? 9 : 2) }], 1);
+      update({ ...data, counts: { ...requireFixture(data.counts), gaps: current } });
+      if (mode === "placed" || mode === "unresolved") {
+        expect(dialog).not.toBeInTheDocument();
+        expect(trigger).toHaveAttribute("aria-disabled", "true");
+        expect(trigger).toHaveAttribute("title", "Coverage changed. Wait for the chain to refresh.");
+        expect(writeText).not.toHaveBeenCalled();
+        return;
+      }
+      expect(dialog).toBeInTheDocument();
+      expect(writeText).not.toHaveBeenCalled();
+      await act(async () => { fireEvent.click(within(dialog).getByRole("button", { name: "Full" })); });
+      expect(writeText).toHaveBeenCalledOnce();
+      const text = requireFixture(vi.mocked(writeText).mock.calls[0])[0];
+      expect(text.includes("A coverage gap affects an entry in this chain")).toBe(mode === "already affected");
+    },
+  );
 
   describe("chain copy feedback", () => {
     const scope = { visibleCount: 2, loadedCount: 2, textLogCount: 0 };

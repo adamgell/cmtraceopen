@@ -30,6 +30,7 @@ import { EvtxCorrelationOverview } from "./EvtxCorrelationOverview";
 import {
   STRENGTH_LABELS,
   chainCopyText,
+  chainGapNotice,
   coverageGapNotice,
   edgeErrorNotice,
   edgeInputNotice,
@@ -728,16 +729,23 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
   const logLoading = useLogStore((s) => usesOpenLog && s.isLoading);
   const isLoading = useEvtxStore((s) => s.isLoading) || logLoading;
   const disputed = data.currentDisputedOrdinals;
-  const currentCounts = data.counts && !data.counts.updating && data.counts.builtFor === data.builtFor &&
-    data.counts.edges.complete && data.counts.model.edgeInputComplete ? data.counts.model : null;
-  const copyDisputed = useMemo(() => {
-    if (!chain) return false;
+  const current = data.counts && !data.counts.updating && data.counts.builtFor === data.builtFor ? data.counts : null;
+  const currentCounts = current?.edges.complete && current.model.edgeInputComplete ? current.model : null;
+  const currentGaps = current?.gaps;
+  const chainGap = chain && chainGapNotice(chain, gaps);
+  const copyBlockReason = useMemo(() => {
+    if (!chain) return null;
+    if (currentGaps && currentGaps !== gaps &&
+        (coverageGapNotice(currentGaps) !== coverageGapNotice(gaps) || chainGapNotice(chain, currentGaps) !== chainGap)) {
+      return "Coverage changed. Wait for the chain to refresh.";
+    }
+    const conflict = "An entry in this chain has conflicting evidence.";
     if (currentCounts) {
       const current = currentCounts.chains.find(row => row.id === chain.id) ??
         resolveOmittedChain(currentCounts, { chainId: chain.id }, new Map<string, TimelineItem>());
-      if (!current || !sameCopyEvidence(chain, current)) return true;
+      if (!current || !sameCopyEvidence(chain, current)) return conflict;
     }
-    if (!disputed?.size) return false;
+    if (!disputed?.size) return null;
     // An incomplete preview can disprove a member even when the origin lookup is unavailable.
     const disputedPreview = new Set<string>();
     for (const { origin, logInput } of data.unplacedList?.items ?? []) {
@@ -753,8 +761,9 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
       return origin !== undefined && !Array.isArray(origin) && origin.kind === "event" &&
         origin.inputOrdinal !== undefined && disputed.has(origin.inputOrdinal);
     };
-    return chain.memberIds.some(memberDisputed) || chain.unresolvedMemberIds.some(memberDisputed);
-  }, [chain, currentCounts, disputed, itemsById, origins, data.unplacedList?.items]);
+    return chain.memberIds.some(memberDisputed) || chain.unresolvedMemberIds.some(memberDisputed) ? conflict : null;
+  }, [chain, currentCounts, currentGaps, gaps, chainGap, disputed, itemsById, origins, data.unplacedList?.items]);
+  const copyDisputed = copyBlockReason !== null;
   const [copyTrigger, setCopyTrigger] = useState<{ element: HTMLElement; loadGeneration: number } | null>(null);
   const previousChain = useRef(chain);
   useLayoutEffect(() => {
@@ -1147,7 +1156,6 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
     chainListNotice(model),
   ].filter((text): text is string => text !== null);
   const header = keyEvidence === null ? null : keyHeader(keyEvidence.keys);
-  const memberHasGap = (id: string) => gaps.originIds.has(id);
   const visibleSequence = sequence === null ? [] : showAllSequence ? sequence.entries : sequence.entries.slice(0, CORRELATION_SEQUENCE_INITIAL);
   const visibleWhy = showAllWhy ? why : why.slice(0, CORRELATION_SEQUENCE_INITIAL);
   const plotNotice = plot === null ? null : plotOmissionNotice(plot);
@@ -1321,9 +1329,9 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
                   </span>
                 )}
               </div>
-              {gaps.originIds.size > 0 && (chain.memberIds.some(memberHasGap) || chain.unresolvedMemberIds.some(memberHasGap)) && (
+              {chainGap && (
                 <div style={{ fontSize: `${sizes.lane}px`, color: palette.caption }}>
-                  A coverage gap affects an entry in this chain, so some links may be missing.
+                  {chainGap}
                 </div>
               )}
               {isPartialChain(chain) && (
@@ -1507,8 +1515,7 @@ export default function EvtxCorrelationView({ nearby = NO_NEARBY, messageSource 
                     size="small"
                     icon={<Copy16Regular />}
                     disabledFocusable={!canCopy}
-                    title={copyDisputed ? "An entry in this chain has conflicting evidence."
-                      : isLoading ? "Wait for the update to finish." : actReason}
+                    title={copyBlockReason ?? (isLoading ? "Wait for the update to finish." : actReason)}
                     onClick={canCopy ? (event) => setCopyTrigger({ element: event.currentTarget, loadGeneration }) : undefined}
                   >
                     Copy as text
