@@ -16,6 +16,7 @@ import {
 import { chainKeyEvidence, projectChainEvidence } from "./evtx-correlation-chains";
 import { gapsClearCompleteness } from "./evtx-correlation-gaps";
 import { recordOrdinal } from "./evtx-correlation-load";
+import { submittedEventTime } from "./evtx-detail-context-model";
 import { timelineOriginId } from "./unified-timeline";
 import { openCorrelationView, openUnplacedList } from "./evtx-correlation-store";
 import { chainAccessibleName, chainTitle, entriesText, keyHeader, levelOfSeverity, spanText } from "./evtx-correlation-view-model";
@@ -144,11 +145,12 @@ function selectedMemberId(
       continue;
     }
     if (origin.inputOrdinal === undefined || !claimsRecord(origin)) continue;
-    const placementMatches = record.timestampEpoch === null
+    const timestamp = submittedEventTime(record);
+    const placementMatches = timestamp === null
       ? data.unplaced.scanComplete && data.unplaced.unplacedListComplete && data.unplaced.unplacedIds.has(id) &&
         !data.itemsById.has(id) && data.unplacedList?.items.some(row =>
           row.origin === origin && !data.unplacedList?.disputedRows?.has(row))
-      : data.itemsById.get(id)?.timestampMs === record.timestampEpoch;
+      : data.itemsById.get(id)?.timestampMs === timestamp;
     if (memberId !== null || data.duplicateOriginIds?.has(id) ||
         disputedOrdinals?.has(origin.inputOrdinal) || data.currentDisputedOrdinals?.has(origin.inputOrdinal) ||
         !placementMatches || soleRecordForOrigin(origin, index) !== record) {

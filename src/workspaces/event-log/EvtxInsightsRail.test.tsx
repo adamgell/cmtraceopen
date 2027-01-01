@@ -727,6 +727,30 @@ describe("EvtxInsightsRail", () => {
       expect(within(card).getByRole("button", { name: /^Show in table:/ })).toBeEnabled();
     });
 
+    it.each(["matching UTC", "off by 1 ms", "invalid text"])("checks recovered Windows time before marking a placed chain (%s)", mode => {
+      const pair = positionedPair();
+      const [placed] = pair.items;
+      if (!placed) throw new Error("Expected a placed event");
+      const timestamp = mode === "invalid text" ? "invalid"
+        : new Date(placed.timestampMs + Number(mode === "off by 1 ms")).toISOString();
+      const target = { ...recordFor(2), timestampEpoch: null, timestamp };
+      const records = [target, recordFor(1)];
+      const data = { ...makeData(pair), inputRecords: records };
+      const chains = railChainsFor(data, true, { missing: false, filtered: false }, null);
+      useEvtxStore.setState({ records, selectedRecordId: target.id });
+      useEvtxLayoutStore.setState({ railTab: "chains" });
+      render(<EvtxInsightsRail summary={null} records={records} chains={chains} />);
+      const card = screen.getByRole("article");
+      expect(within(card).getAllByRole("listitem")).toHaveLength(2);
+      if (mode === "matching UTC") {
+        expect(card).toHaveAttribute("aria-current", "true");
+        expect(card).toHaveAccessibleName(/contains the selected entry$/);
+      } else {
+        expect(card).not.toHaveAttribute("aria-current");
+        expect(card).not.toHaveAccessibleName(/contains the selected entry/);
+      }
+    });
+
     it("marks and scopes the submitted Windows event past an identical loaded twin", () => {
       const cited = recordFor(2);
       const twin = { ...cited, id: 42 };
@@ -871,6 +895,52 @@ describe("EvtxInsightsRail", () => {
       expect(flag).toBeVisible();
       expect(isInaccessible(flag)).toBe(false);
       expect(within(genuine).queryByText("Projected message")).toBeNull();
+    });
+
+    it.each([
+      [1, "verified"], [100, "verified"], [100, "recoverable time"],
+      [100, "wrong provider"], [100, "invalid position"],
+    ] as const)("checks a selected Windows pair with neither endpoint timed after %i stronger pairs (peer: %s)", (count, peer) => {
+      const rows = positionedPair().items.map(({ origin, message }, index) => ({
+        origin: index === 0 && peer === "invalid position" && origin.kind === "event"
+          ? { ...origin, inputOrdinal: count * 2 + 2 } : origin,
+        message, reason: "missingTimestamp" as const,
+      }));
+      const untimed = [2, 1].map(id => ({
+        ...recordFor(id), timestampEpoch: null,
+        timestamp: id === 2 && peer === "recoverable time" ? new Date(T0 + 2_000).toISOString() : "",
+        ...(id === 2 && peer === "wrong provider" ? { provider: "Other provider" } : {}),
+      }));
+      const extra = Array.from({ length: count * 2 }, (_, i) => recordFor(i + 3));
+      const records = [...untimed, ...extra];
+      const items = extra.map((record, i) => {
+        const item = eventItem(record.id, record.timestampEpoch);
+        if (item.origin.kind !== "event") throw new Error("Expected an event");
+        return { ...item, origin: { ...item.origin, inputOrdinal: i + 2 } };
+      });
+      const edges = Array.from({ length: count }, (_, i) => synthetic(`pair-${i}`, rid(2 * i + 3), rid(2 * i + 4)));
+      const data = makeData({
+        items, edges: [...edges, synthetic("tail", rid(1), rid(2), "candidate")],
+        scope: { visibleCount: records.length, loadedCount: records.length, textLogCount: 0 },
+        unplacedList: { items: rows, total: 2 },
+        unplaced: { scanComplete: true, unplacedListComplete: true, unplacedIds: new Set([rid(1), rid(2)]) },
+      });
+      if (count === 100) expect(data.model?.beyondCap).toMatchObject([{ strength: "candidate", members: [rid(1), rid(2)] }]);
+      const chains = railChainsFor({ ...data, inputRecords: records, origins: originLookup(items, rows) },
+        true, { missing: false, filtered: false }, null);
+      useEvtxStore.setState({ records, selectedRecordId: 1, timeZoneMode: "utc" });
+      useEvtxLayoutStore.setState({ railTab: "chains" });
+      render(<EvtxInsightsRail summary={null} records={records} chains={chains} />);
+      if (peer !== "verified") {
+        expect(screen.queryByRole("article", { current: true })).toBeNull();
+        expect(screen.queryByRole("article", { name: /Candidate, 2 entries/ })).toBeNull();
+        return;
+      }
+      const card = screen.getByRole("article", { current: true });
+      expect(card).toHaveAccessibleName(/Candidate, 2 entries, partial, contains the selected entry$/);
+      expect(within(card).getByText("No loaded timeline position")).toBeVisible();
+      expect(within(card).queryByRole("listitem")).toBeNull();
+      expect(card).not.toHaveTextContent(/\d{2}:\d{2}:\d{2}/);
     });
 
     it("counts only loaded steps beyond six and keeps missing positions separate", () => {
