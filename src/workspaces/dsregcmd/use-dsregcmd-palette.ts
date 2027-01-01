@@ -6,13 +6,12 @@ import { useUiStore } from "../../stores/ui-store";
 export function useDsregcmdPalette() {
   const themeId = useUiStore((s) => s.themeId);
   const { fluentTheme, severityPalette } = getThemeById(themeId);
-  const warning = { ...severityPalette.status.warning, ...severityPalette.warning };
   const yellow = fluentTheme.colorPaletteYellowBackground1;
   const chipStyles = {
     good: {
       backgroundColor: tokens.colorPaletteGreenBackground1,
       borderColor: tokens.colorPaletteGreenBackground3,
-      color: readableOn(fluentTheme.colorPaletteGreenBackground1, severityPalette.status.success.foreground, 4.5),
+      color: readableOn(fluentTheme.colorPaletteGreenBackground1, fluentTheme.colorPaletteGreenForeground1, 4.5),
     },
     bad: {
       backgroundColor: severityPalette.error.background,
@@ -21,8 +20,8 @@ export function useDsregcmdPalette() {
     },
     warn: {
       backgroundColor: tokens.colorPaletteYellowBackground1,
-      borderColor: readableOn(yellow, warning.foreground, 3),
-      color: readableOn(yellow, warning.text, 4.5),
+      borderColor: readableOn(yellow, fluentTheme.colorPaletteMarigoldForeground1, 3),
+      color: readableOn(yellow, fluentTheme.colorPaletteMarigoldForeground2, 4.5),
     },
     neutral: {
       backgroundColor: tokens.colorNeutralBackground3,
